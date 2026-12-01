@@ -14,6 +14,11 @@ Special case — X/Twitter multi-photo posts:
 Supports: YouTube, X/Twitter, Instagram, TikTok, Reddit, Facebook,
 Vimeo, SoundCloud + 1000+ more sites (anything yt-dlp handles).
 
+Guest Mode (Bot API 10.0): when the bot is @mentioned in a chat it is not a
+member of (private chats included) it posts ONE reply there via
+answerGuestQuery — either the already-cached file or a deep link that carries
+the URL into the private chat, where the normal flow finishes the download.
+
 Access control: only ALLOWED_USER_ID (the owner) can use it.
 """
 
@@ -24,6 +29,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -33,10 +39,15 @@ import urllib.parse
 
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                     InputMediaPhoto, InputMediaVideo, InputMediaAudio,
-                    InputMediaDocument, KeyboardButton, ReplyKeyboardMarkup)
+                    InputMediaDocument, KeyboardButton, ReplyKeyboardMarkup,
+                    InlineQueryResultArticle, InputTextMessageContent,
+                    InlineQueryResultCachedVideo, InlineQueryResultCachedAudio,
+                    InlineQueryResultCachedDocument)
 from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -89,6 +100,41 @@ MODE_PRO = "🎬 حرفه‌ای"
 # Quick mode: 1080p first; the format selectors fall back to lower
 # qualities (or best) automatically when 1080p doesn't exist.
 QUICK_QUALITY = "1080p"
+
+# ── Guest Mode (Bot API 10.0) ───────────────────────────────────────────
+# With Guest Mode enabled in @BotFather's Mini App, the bot receives a
+# "guest_message" update whenever someone mentions @username in a chat the
+# bot is NOT a member of (private chats included) and may post exactly ONE
+# reply there via answerGuestQuery. No history / member list access.
+GUEST_MODE = os.environ.get("XD_GUEST_MODE", "1") == "1"
+# Guest replies are allowed in private chats by default; groups are opt-in.
+GUEST_ALLOW_GROUPS = os.environ.get("XD_GUEST_ALLOW_GROUPS", "0") == "1"
+# If the URL was downloaded before, re-send that file_id directly in the
+# guest chat; otherwise (or if Telegram rejects it) fall back to a deep link.
+GUEST_DIRECT = os.environ.get("XD_GUEST_DIRECT", "1") == "1"
+# Reply with "private bot" to strangers instead of staying silent.
+GUEST_DENY_NOTICE = os.environ.get("XD_GUEST_DENY_NOTICE", "0") == "1"
+GUEST_TOKEN_PREFIX = "g_"
+GUEST_TOKEN_TTL = int(os.environ.get("XD_GUEST_TOKEN_TTL", "3600"))
+GUEST_MAX_TOKENS = 500
+GUEST_COOLDOWN = 3.0            # seconds between two guest replies per user
+
+
+def _parse_id_set(raw: str) -> set[int]:
+    ids = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            ids.add(int(part))
+    return ids
+
+
+GUEST_ALLOWED_IDS = (
+    _parse_id_set(os.environ.get("XD_GUEST_ALLOWED_IDS", "")) or {ALLOWED_USER_ID}
+)
+GUEST_TOKENS: dict[str, dict] = {}   # token -> {url, note, uid, ts}
+GUEST_LAST: dict[int, float] = {}    # user id -> last guest reply timestamp
+FILE_CACHE: dict[str, dict] = {}     # url -> {kind, file_id, caption}
 
 def mode_kb(chat_id):
     return ReplyKeyboardMarkup(
@@ -751,10 +797,31 @@ def is_owner(update: Update) -> bool:
     return update.effective_user is not None and update.effective_user.id == ALLOWED_USER_ID
 
 
+def guest_allowed(user_id: int | None) -> bool:
+    """Who may summon the bot via @mention in a chat it is not a member of."""
+    return user_id is not None and user_id in GUEST_ALLOWED_IDS
+
+
 # ── Handlers ────────────────────────────────────────────────────────────
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         await update.message.reply_text("🔒 فقط مالک می‌تونه استفاده کنه.")
+        return
+    # Deep link handed out by a guest-mode reply: carry the URL over from the
+    # chat where the bot was mentioned into its private chat, then run the
+    # exact same pipeline as a normally received link.
+    if ctx.args and ctx.args[0].startswith(GUEST_TOKEN_PREFIX):
+        rec = redeem_guest_token(ctx.args[0], update.effective_user.id)
+        if rec is None:
+            await update.message.reply_text(
+                "⌛️ این لینک منقضی شده یا مال شما نیست.\n"
+                "دوباره توی همون چت ربات رو منشن کن."
+            )
+            return
+        await update.message.reply_text(
+            f"📥 لینک از چت مهمان دریافت شد:\n{rec['url']}"
+        )
+        await handle_link(update, ctx, f"{rec['url']}\n{rec['note']}")
         return
     await update.message.reply_text(
         "🎬 لینک بفرست، ویدیو تحویل بگیر\n\n"
@@ -765,6 +832,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• پست‌های چندعکسی X → همهٔ عکسها یه‌جا میاد (بدون انتخاب کیفیت)\n"
         "• /mp3 قبل از لینک = فقط صدا (بدون انتخاب کیفیت)\n"
         "• /dp username یا لینک پروفایل اینستاگرام = عکس پروفایل\n"
+        "• توی هر چت (حتی پیوی با دیگران) ربات رو @منشن کن = همون‌جا پیام می‌فرسته\n"
         "• سقف تلگرام: ~۵۰MB — کیفیت‌های بالاتر ممکنه جا نشه",
         reply_markup=mode_kb(update.effective_chat.id),
     )
@@ -1015,10 +1083,201 @@ async def on_channel_forward(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             pass
 
 
+# ── Guest Mode (Bot API 10.0) ──────────────────────────────────────────
+class GuestUpdateFilter(filters.UpdateFilter):
+    """Match only guest updates — a mention in a chat the bot is not in."""
+
+    def filter(self, update: Update) -> bool:
+        return update.guest_message is not None
+
+
+def _purge_guest_tokens(now: float) -> None:
+    for tok, rec in list(GUEST_TOKENS.items()):
+        if now - rec["ts"] > GUEST_TOKEN_TTL:
+            GUEST_TOKENS.pop(tok, None)
+    while len(GUEST_TOKENS) > GUEST_MAX_TOKENS:
+        GUEST_TOKENS.pop(next(iter(GUEST_TOKENS)))
+
+
+def new_guest_token(url: str, note: str, uid: int) -> str:
+    now = time.time()
+    _purge_guest_tokens(now)
+    tok = GUEST_TOKEN_PREFIX + secrets.token_urlsafe(9)
+    GUEST_TOKENS[tok] = {"url": url, "note": note, "uid": uid, "ts": now}
+    return tok
+
+
+def redeem_guest_token(token: str, uid: int) -> dict | None:
+    rec = GUEST_TOKENS.get(token)
+    if not rec:
+        return None
+    if time.time() - rec["ts"] > GUEST_TOKEN_TTL:
+        GUEST_TOKENS.pop(token, None)   # expired
+        return None
+    if rec["uid"] != uid:
+        return None                      # not yours — don't burn it
+    GUEST_TOKENS.pop(token, None)        # single use
+    return rec
+
+
+def cache_key(url: str) -> str:
+    """Normalise a URL for the file cache (X links, trailing fragments)."""
+    m = X_URL_RE.search(url or "")
+    if m:
+        return f"x:{m.group(1)}"
+    return (url or "").split("#", 1)[0]
+
+
+def remember_file(url: str, sent) -> None:
+    """Cache a delivered file_id so a later guest mention can re-send it."""
+    if not url or sent is None:
+        return
+    kind = fid = None
+    if getattr(sent, "video", None):
+        kind, fid = "video", sent.video.file_id
+    elif getattr(sent, "audio", None):
+        kind, fid = "audio", sent.audio.file_id
+    elif getattr(sent, "document", None):
+        kind, fid = "document", sent.document.file_id
+    if not kind:
+        return
+    while len(FILE_CACHE) >= 200:
+        FILE_CACHE.pop(next(iter(FILE_CACHE)))
+    FILE_CACHE[cache_key(url)] = {
+        "kind": kind, "file_id": fid,
+        "caption": sanitize_caption(getattr(sent, "caption", None)),
+    }
+
+
+def cached_guest_result(url: str, result_id: str):
+    """InlineQueryResult re-sending an already delivered file (by file_id)."""
+    rec = FILE_CACHE.get(cache_key(url))
+    if not rec:
+        return None
+    cap = rec.get("caption") or None
+    title = (rec.get("caption") or "XD Downloader")[:60]
+    if rec["kind"] == "video":
+        return InlineQueryResultCachedVideo(
+            id=result_id, video_file_id=rec["file_id"], title=title, caption=cap)
+    if rec["kind"] == "audio":
+        return InlineQueryResultCachedAudio(
+            id=result_id, audio_file_id=rec["file_id"], caption=cap)
+    return InlineQueryResultCachedDocument(
+        id=result_id, document_file_id=rec["file_id"], title=title, caption=cap)
+
+
+def guest_source(msg) -> tuple[str | None, str]:
+    """URL + raw text from the mention itself or from the message it replies to."""
+    texts = [msg.text or msg.caption or ""]
+    rep = getattr(msg, "reply_to_message", None)
+    if rep is not None:
+        texts.append(rep.text or rep.caption or "")
+    for t in texts:
+        url = extract_url(t)
+        if url:
+            return url, t
+    return None, texts[0]
+
+
+async def _guest_reply(ctx, msg, text: str):
+    await ctx.bot.answer_guest_query(
+        msg.guest_query_id,
+        InlineQueryResultArticle(
+            id="g" + secrets.token_hex(4),
+            title="XD Downloader",
+            description="دریافت فایل در پیوی ربات",
+            input_message_content=InputTextMessageContent(text),
+        ),
+    )
+
+
+async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.guest_message
+    if msg is None or not msg.guest_query_id:
+        return
+    user = msg.from_user
+    if user is None or user.is_bot:
+        return
+    if msg.chat.type not in ("private", "group", "supergroup"):
+        return
+    if msg.chat.type != "private" and not GUEST_ALLOW_GROUPS:
+        return
+    if not guest_allowed(user.id):
+        if GUEST_DENY_NOTICE:
+            await _guest_reply(
+                ctx, msg, "🔒 این ربات خصوصیه و فقط مالکش می‌تونه صداش کنه.")
+        return
+
+    now = time.time()
+    if now - GUEST_LAST.get(user.id, 0.0) < GUEST_COOLDOWN:
+        return
+    GUEST_LAST[user.id] = now
+
+    url, raw = guest_source(msg)
+    if not url:
+        await _guest_reply(
+            ctx, msg,
+            "🔗 یه لینک بفرست، یا به پیام حاوی لینک ریپلای کن و ربات رو منشن کن.")
+        return
+
+    result_id = "g" + secrets.token_hex(4)
+
+    # Fast path: this URL was already downloaded in the private chat, so the
+    # file_id can be posted here directly (one reply, no extra work).
+    if GUEST_DIRECT:
+        cached = cached_guest_result(url, result_id)
+        if cached is not None:
+            try:
+                await ctx.bot.answer_guest_query(msg.guest_query_id, cached)
+                log.info("guest reply: cached %s -> chat %s", url, msg.chat.id)
+                return
+            except TelegramError as exc:
+                log.info("guest cached result rejected, using link: %s", exc)
+
+    username = ctx.bot.username or (await ctx.bot.get_me()).username
+    note = user_note(re.sub(rf"@{re.escape(username)}\b", "", raw))
+    token = new_guest_token(url, note, user.id)
+    link = f"https://t.me/{username}?start={token}"
+    text = (
+        "🎬 لینک دریافت شد.\n"
+        "برای تحویل فایل روی دکمه‌ی زیر بزن — دانلود توی پیوی ربات انجام می‌شه."
+    )
+    await ctx.bot.answer_guest_query(
+        msg.guest_query_id,
+        InlineQueryResultArticle(
+            id=result_id,
+            title="XD Downloader",
+            description="دریافت فایل در پیوی ربات",
+            input_message_content=InputTextMessageContent(text),
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("📥 دریافت در پیوی", url=link)]]),
+        ),
+    )
+    log.info("guest reply: deep link %s -> chat %s", url, msg.chat.id)
+
+
+async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Handler for 'guest_message' updates.
+
+    Runs in an earlier handler group and always stops propagation: a guest
+    update also exposes a Message through `effective_message`, and the normal
+    handlers would try to reply into a chat the bot cannot write to.
+    """
+    try:
+        await _handle_guest(update, ctx)
+    except Exception:
+        log.exception("guest handler failed")
+    raise ApplicationHandlerStop
+
+
+# ── Link handling (shared by direct messages and guest deep links) ──────
 async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
-    text = update.message.text or ""
+    await handle_link(update, ctx, update.message.text or "")
+
+
+async def handle_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     url = extract_url(text)
     if not url:
         await update.message.reply_text("لینک معتبر پیدا نکردم. یه URL کامل بفرست.")
@@ -1369,6 +1628,7 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
             await sent.edit_reply_markup(reply_markup=await add_share(update, sent, "media"))
         except Exception:
             log.exception("share kb attach failed")
+        remember_file(f"https://x.com/i/status/{tweet_id}", sent)
         try:
             await wait_msg.delete()
         except Exception:
@@ -1477,6 +1737,7 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
                 await sent.edit_reply_markup(reply_markup=await add_share(update, sent, "media"))
             except Exception:
                 log.exception("share kb attach failed")
+        remember_file(url, sent)
         try:
             await wait_msg.delete()
         except Exception:
@@ -1494,6 +1755,10 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
 
 def main():
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
+    # Guest Mode first (group -1) so a mention in a foreign chat never reaches
+    # the regular message handlers, which would reply into an unwritable chat.
+    if GUEST_MODE:
+        app.add_handler(MessageHandler(GuestUpdateFilter(), on_guest), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", start))
     app.add_handler(CommandHandler("mp3", on_mp3))
@@ -1518,14 +1783,17 @@ def main():
             on_link,
         )
     )
-    log.info(f"XD bot polling started (owner={ALLOWED_USER_ID})")
+    log.info(f"XD bot polling started (owner={ALLOWED_USER_ID}, guest={GUEST_MODE})")
     # Explicit allowed_updates: an earlier bare getUpdates() can otherwise leave
     # the bot's subscription stuck to a partial set, silently dropping messages.
     # NOTE: channel_post deliberately EXCLUDED — receiving it makes the bot treat
     # its own/echoed channel posts as user links ("در حال بررسی…" spam in channel).
-    app.run_polling(
-        drop_pending_updates=True,
-        allowed_updates=["message", "edited_message", "callback_query"])
+    # guest_message is opt-in: without it the bot never sees @mentions in chats
+    # it is not a member of (Bot API 10.0 Guest Mode).
+    allowed = ["message", "edited_message", "callback_query"]
+    if GUEST_MODE:
+        allowed.append("guest_message")
+    app.run_polling(drop_pending_updates=True, allowed_updates=allowed)
 
 
 if __name__ == "__main__":
