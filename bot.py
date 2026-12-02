@@ -1600,14 +1600,16 @@ def _spawn(coro) -> None:
     task.add_done_callback(_GUEST_TASKS.discard)
 
 
-async def _guest_edit(ctx, inline_message_id: str | None, text: str) -> None:
+async def _guest_edit(ctx, inline_message_id: str | None, text: str,
+                      reply_markup=None) -> None:
     """Best-effort edit of the guest reply — an inline message we can still
     write to even though the bot is not a member of that chat."""
     if not inline_message_id:
         return
     try:
         await ctx.bot.edit_message_text(
-            text[:4000], inline_message_id=inline_message_id)
+            text[:4000], inline_message_id=inline_message_id,
+            reply_markup=reply_markup)
     except TelegramError as exc:
         log.info("guest reply edit skipped: %s", exc)
 
@@ -1702,7 +1704,8 @@ def _guest_fetch(url: str, note: str) -> dict:
             "duration": 0, "caption": _link_safe_truncate(own)}
 
 
-async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict) -> None:
+async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
+                         reply_markup=None) -> None:
     """Turn the placeholder guest reply into the real media — BY URL.
 
     The guest reply is an inline message, so editMessageMedia works without
@@ -1738,11 +1741,13 @@ async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict) -> None
         log.info("guest inline upgrade failed: %s", exc)
         await _guest_edit(
             ctx, inline_message_id,
-            "❌ نمایش مستقیم اینجا کار نمی‌کنه — روی دکمهٔ «دریافت در پیوی» بزن تا دانلود بشه.")
+            "❌ نمایش مستقیم اینجا کار نمی‌کنه — روی دکمهٔ «دریافت در پیوی» بزن تا دانلود بشه.",
+            reply_markup=reply_markup)
 
 
 async def _guest_deliver(ctx, url: str, note: str,
-                         inline_message_id: str | None):
+                         inline_message_id: str | None,
+                         reply_markup=None) -> None:
     """Background: resolve a public stream URL and upgrade the inline reply.
 
     This reply is the ONLY place guest content ever appears. Nothing is sent
@@ -1753,21 +1758,26 @@ async def _guest_deliver(ctx, url: str, note: str,
     GUEST_INFLIGHT.add(key)
     try:
         await _guest_edit(ctx, inline_message_id,
-                          "⏳ دارم لینک مستقیم رو آماده می‌کنم…")
+                          "⏳ دارم لینک مستقیم رو آماده می‌کنم…",
+                          reply_markup=reply_markup)
         work = await asyncio.to_thread(_guest_fetch, url, note)
         if work.get("error"):
-            await _guest_edit(ctx, inline_message_id, f"❌ {work['error']}")
+            await _guest_edit(ctx, inline_message_id, f"❌ {work['error']}",
+                              reply_markup=reply_markup)
             return
         if work["kind"] == "text":
             # Text-only post: show the text right in the guest reply.
-            await _guest_edit(ctx, inline_message_id, work["caption"])
+            await _guest_edit(ctx, inline_message_id, work["caption"],
+                              reply_markup=reply_markup)
             return
-        await _guest_upgrade(ctx, inline_message_id, work)
+        await _guest_upgrade(ctx, inline_message_id, work,
+                             reply_markup=reply_markup)
     except Exception:
         log.exception("guest delivery failed for %s", url)
         await _guest_edit(
             ctx, inline_message_id,
-            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی.")
+            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی.",
+            reply_markup=reply_markup)
     finally:
         GUEST_INFLIGHT.discard(key)
 
@@ -1819,6 +1829,8 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     note = user_note(re.sub(rf"@{re.escape(username)}\b", "", raw))
     token = new_guest_token(url, note, user.id)
     link = f"https://t.me/{username}?start={token}"
+    reply_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("📥 دریافت در پیوی", url=link)]])
     if GUEST_DELIVER:
         text = (
             "🎬 لینک دریافت شد — ⏳ دارم آماده‌اش می‌کنم.\n"
@@ -1828,7 +1840,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         text = (
             "🎬 لینک دریافت شد.\n"
-            "برای تحویل فایل روی دکمه‌ی زیر بزن — دانلود توی پیوی ربات انجام می‌شه."
+            "برای تحویل فایل روی دکمهٔ زیر بزن — دانلود توی پیوی ربات انجام می‌شه."
         )
     sent = await ctx.bot.answer_guest_query(
         msg.guest_query_id,
@@ -1838,8 +1850,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             description=("نمایش خودکار همین‌جا + دکمهٔ پیوی"
                         if GUEST_DELIVER else "دریافت فایل در پیوی ربات"),
             input_message_content=InputTextMessageContent(text),
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("📥 دریافت در پیوی", url=link)]]),
+            reply_markup=reply_markup,
         ),
     )
     log.info("guest reply: deep link %s -> chat %s", url, msg.chat.id)
@@ -1853,7 +1864,8 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         log.info("guest delivery already in flight for %s", url)
         return
     _spawn(_guest_deliver(ctx, url, note,
-                          getattr(sent, "inline_message_id", None)))
+                          getattr(sent, "inline_message_id", None),
+                          reply_markup))
 
 
 async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
