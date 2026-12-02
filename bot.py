@@ -153,14 +153,15 @@ GUEST_QUALITY = os.environ.get("XD_GUEST_QUALITY", "1080p")
 # Public media bridge for guest replies. Telegram cannot fetch
 # YouTube's IP-locked stream URLs, and a guest reply may not upload a
 # new file. So the downloaded file is briefly published under the
-# account's public web root; Telegram fetches it over plain HTTP and
-# the file is deleted a few minutes later. Nothing goes to a chat.
+# account's public web root; Telegram fetches it over HTTPS from the
+# account's real domain and the file is deleted a few minutes later.
+# Nothing goes to a chat.
 PUBLIC_MEDIA_DIR = os.environ.get(
     "XD_PUBLIC_MEDIA_DIR",
     os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                   "..", "public_html", "xdmedia")))
 PUBLIC_BASE = os.environ.get(
-    "XD_PUBLIC_BASE", "http://85.158.145.140/~vckubnvs").rstrip("/")
+    "XD_PUBLIC_BASE", "https://rebeliance.pouyan.it").rstrip("/")
 PUBLIC_URL_TTL = int(os.environ.get("XD_PUBLIC_URL_TTL", "600"))
 
 
