@@ -1674,7 +1674,7 @@ def _guest_fetch(url: str, note: str) -> dict:
         "--no-warnings",
         "--socket-timeout", "30",
         "-g",
-        "-f", "best[ext=mp4]/best",
+        "-f", "best/bestvideo",
     ]
     cookies_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "cookies.txt")
