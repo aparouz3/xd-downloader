@@ -16,13 +16,15 @@ Vimeo, SoundCloud + 1000+ more sites (anything yt-dlp handles).
 
 Guest Mode (Bot API 10.0): when the bot is @mentioned in a chat it is not a
 member of (private chats included) it posts ONE reply there via
-answerGuestQuery — either the already-cached file or a deep link that carries
+answerGuestQuery — either the already-cached media or a deep link that carries
 the URL into the private chat, where the normal flow finishes the download.
-On top of that the reply is upgraded in place: the file is downloaded in the
-background, delivered into the guest's private chat and the inline reply is
-edited into the real video (editMessageMedia).
+On top of that the reply is upgraded in place: a PUBLIC stream URL is resolved
+in the background (no local download, no upload) and the inline reply is
+edited into the real video/photo (editMessageMedia). Guest content is NEVER
+sent to any private chat — not the admin's, not the guest's.
 
-Access control: only ALLOWED_USER_ID (the owner) can use it.
+Access control: the admin (ALLOWED_USER_ID) plus every user added from the
+/admin panel (persisted in users.json next to this file).
 """
 
 import asyncio
@@ -45,6 +47,7 @@ from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                     InputMediaPhoto, InputMediaVideo, InputMediaAudio,
                     InputMediaDocument, KeyboardButton, ReplyKeyboardMarkup,
                     InlineQueryResultArticle, InputTextMessageContent,
+                    InlineQueryResultVideo, InlineQueryResultPhoto,
                     InlineQueryResultCachedVideo, InlineQueryResultCachedAudio,
                     InlineQueryResultCachedPhoto,
                     InlineQueryResultCachedDocument)
@@ -62,7 +65,9 @@ from telegram.ext import (
 
 # ── Config ──────────────────────────────────────────────────────────────
 BOT_TOKEN = os.environ.get("XD_BOT_TOKEN", "8903556855:CHANGE_ME")
-# Only this user may use the bot (owner's Telegram user id, NOT channel id).
+# The MAIN admin (owner's Telegram user id, NOT channel id). Everyone else
+# is granted access from the /panel command (stored in users.json next to
+# this file) or through the ALLOWED_USER_IDS env var.
 ALLOWED_USER_ID = int(os.environ.get("ALLOWED_USER_ID", "5669842121"))
 DOWNLOAD_DIR = os.environ.get("XD_DOWNLOAD_DIR", "/root/xd-downloader/downloads")
 TG_FILE_LIMIT = 50 * 1024 * 1024  # bot API hard limit for video upload
@@ -140,9 +145,68 @@ def _parse_id_set(raw: str) -> set[int]:
     return ids
 
 
-GUEST_ALLOWED_IDS = (
-    _parse_id_set(os.environ.get("XD_GUEST_ALLOWED_IDS", "")) or {ALLOWED_USER_ID}
-)
+# ── Multi-user access (admin + users granted from /panel) ──────────────
+# The admin (ALLOWED_USER_ID) is ALWAYS allowed. Every other allowed user
+# lives in users.json beside this file (gitignored) and/or in ALLOWED_USER_IDS.
+USERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.json")
+
+
+def _load_extra_users() -> dict[int, str]:
+    try:
+        with open(USERS_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        log.warning("users.json unreadable: %s", e)
+        return {}
+    out: dict[int, str] = {}
+    for key, val in ((data or {}).get("users") or {}).items():
+        if not str(key).lstrip("-").isdigit():
+            continue
+        name = val.get("name", "") if isinstance(val, dict) else str(val)
+        out[int(key)] = str(name)
+    return out
+
+
+EXTRA_USERS: dict[int, str] = _load_extra_users()
+ENV_EXTRA_IDS = _parse_id_set(os.environ.get("ALLOWED_USER_IDS", ""))
+
+
+def allowed_ids() -> set[int]:
+    """Everyone who may use the bot: admin + panel users + env users."""
+    return {ALLOWED_USER_ID} | set(EXTRA_USERS) | ENV_EXTRA_IDS
+
+
+def save_extra_users() -> None:
+    payload = {"users": {str(k): {"name": v} for k, v in sorted(EXTRA_USERS.items())}}
+    tmp = USERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, USERS_FILE)
+
+
+def add_extra_user(uid: int, name: str = "") -> bool:
+    """Grant access. Returns False when the id is already allowed."""
+    if uid in allowed_ids():
+        return False
+    EXTRA_USERS[uid] = name
+    save_extra_users()
+    return True
+
+
+def remove_extra_user(uid: int) -> bool:
+    """Revoke access. The main admin can never be removed."""
+    if uid == ALLOWED_USER_ID or uid not in EXTRA_USERS:
+        return False
+    EXTRA_USERS.pop(uid, None)
+    save_extra_users()
+    return True
+
+
+# Guest summons: an explicit XD_GUEST_ALLOWED_IDS list wins, otherwise every
+# allowed user may @mention the bot in a chat it is not a member of.
+GUEST_ALLOWED_IDS = _parse_id_set(os.environ.get("XD_GUEST_ALLOWED_IDS", ""))
 GUEST_TOKENS: dict[str, dict] = {}   # token -> {url, note, uid, ts}
 GUEST_LAST: dict[int, float] = {}    # user id -> last guest reply timestamp
 FILE_CACHE: dict[str, dict] = {}     # url -> {kind, file_id, caption}
@@ -194,7 +258,12 @@ def _share_payload(msgs) -> list[dict]:
 
 async def add_share(update, sent, kind: str) -> InlineKeyboardMarkup | None:
     """Pro mode only: snapshot 'sent' message(s) for a native channel re-post
-    and return the share-button keyboard (None in quick mode)."""
+    and return the share-button keyboard (None in quick mode).
+
+    The button publishes into the admin's own channel, so non-admin users
+    never see it."""
+    if not is_owner(update):
+        return None
     if not isinstance(sent, (list, tuple)):
         sent = [sent]
     key = str(next(_share_seq))
@@ -811,19 +880,40 @@ def download_ig_profile_pic(username: str) -> tuple[str | None, str | None]:
 
 # ── Access control ──────────────────────────────────────────────────────
 def is_owner(update: Update) -> bool:
+    """The MAIN admin: panel, /add /del, channel publishing."""
     return update.effective_user is not None and update.effective_user.id == ALLOWED_USER_ID
+
+
+def is_allowed(update: Update) -> bool:
+    """Any user granted access (admin included) — downloads, modes, guest."""
+    user = update.effective_user
+    return user is not None and user.id in allowed_ids()
 
 
 def guest_allowed(user_id: int | None) -> bool:
     """Who may summon the bot via @mention in a chat it is not a member of."""
-    return user_id is not None and user_id in GUEST_ALLOWED_IDS
+    if user_id is None:
+        return False
+    return user_id in (GUEST_ALLOWED_IDS or allowed_ids())
 
 
 # ── Handlers ────────────────────────────────────────────────────────────
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        await update.message.reply_text("🔒 فقط مالک می‌تونه استفاده کنه.")
+    if not is_allowed(update):
+        uid = update.effective_user.id if update.effective_user else 0
+        await update.message.reply_text(
+            "🔒 دسترسی نداری.\n\n"
+            f"شناسه عددی تو: {uid}\n"
+            "این شناسه رو به مدیر ربات بده تا از پنل اضافه‌ت کنه.")
         return
+    # Remember the display name of panel-added users for the /panel list.
+    user = update.effective_user
+    if user is not None and user.id in EXTRA_USERS and not EXTRA_USERS[user.id]:
+        EXTRA_USERS[user.id] = user.full_name or user.username or ""
+        try:
+            save_extra_users()
+        except OSError as e:
+            log.warning("users.json save failed: %s", e)
     # Deep link handed out by a guest-mode reply: carry the URL over from the
     # chat where the bot was mentioned into its private chat, then run the
     # exact same pipeline as a normally received link.
@@ -838,12 +928,9 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"📥 لینک از چت مهمان دریافت شد:\n{rec['url']}"
         )
-        # Auto-delivery may already be downloading this exact URL — a second
-        # run would only produce a duplicate file in the private chat.
-        if GUEST_DELIVER and cache_key(rec["url"]) in GUEST_INFLIGHT:
-            await update.message.reply_text(
-                "⏳ همین لینک داره دانلود می‌شه — چند لحظه دیگه فایل میاد.")
-            return
+        # The auto-upgrade never writes into a private chat, so the deep link
+        # must always run the normal pipeline here — even while the same URL
+        # is being upgraded in the chat where the bot was mentioned.
         await handle_link(update, ctx, f"{rec['url']}\n{rec['note']}")
         return
     await update.message.reply_text(
@@ -856,7 +943,15 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• /mp3 قبل از لینک = فقط صدا (بدون انتخاب کیفیت)\n"
         "• /dp username یا لینک پروفایل اینستاگرام = عکس پروفایل\n"
         "• توی هر چت (حتی پیوی با دیگران) ربات رو @منشن کن = همون‌جا پیام می‌فرسته\n"
-        "• سقف تلگرام: ~۵۰MB — کیفیت‌های بالاتر ممکنه جا نشه",
+        "• سقف تلگرام: ~۵۰MB — کیفیت‌های بالاتر ممکنه جا نشه"
+        + ("\n\n👑 دستورات مدیر:\n"
+           "• /panel — پنل مدیریت کاربران\n"
+           "• /add <شناسه> یا ریپلای /add روی پیام کاربر — افزودن کاربر\n"
+           "• /del <شناسه> — حذف کاربر\n"
+           "• /users — فهرست کاربران مجاز\n"
+           "• /whoami — نمایش شناسه عددی خودت"
+           if is_owner(update) else
+           "\n\n✅ تو کاربر مجازی. /whoami بزن اگه شناسه‌ات رو می‌خوای."),
         reply_markup=mode_kb(update.effective_chat.id),
     )
 
@@ -907,7 +1002,7 @@ async def ask_quality(update: Update, url: str, user_caption: str = "",
 async def on_share(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """'ارسال به کانال' button: forward the exact stored message(s) to the channel."""
     if not is_owner(update):
-        await update.callback_query.answer("فقط صاحب ربات می‌تونه.", show_alert=True)
+        await update.callback_query.answer("فقط مدیر می‌تونه در کانال منتشر کنه.", show_alert=True)
         return
     key = update.callback_query.data.split(":", 1)[1]
     rec = SHARES.get(key)
@@ -967,7 +1062,7 @@ async def repost_to_channel(bot_obj, rec: dict) -> None:
 
 async def on_mode_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Reply-keyboard press of ⚡ سریع / 🎬 حرفه‌ای — sticky per-chat mode switch."""
-    if not is_owner(update):
+    if not is_allowed(update):
         return
     chat_id = update.effective_chat.id
     MODES[chat_id] = "quick" if (update.message.text or "").strip() == MODE_QUICK else "pro"
@@ -1051,7 +1146,7 @@ async def _flush_fwd_group(ctx, mgid: str, chat_id: int):
 
 
 async def on_channel_forward(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Owner forwards a post (channel/elsewhere) into the bot DM → publish it
+    """Admin forwards a post (channel/elsewhere) into the bot DM → publish it
     into SHARE_CHANNEL natively: no 'Forwarded from' header, no bot name."""
     if not is_owner(update):
         return
@@ -1104,6 +1199,270 @@ async def on_channel_forward(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await m.reply_text(f"❌ انتشار در کانال شکست خورد: {str(e)[:120]}")
         except Exception:
             pass
+
+
+# ── Admin panel — multi-user access management ─────────────────────────
+# user_id -> "add" | "del": the panel is waiting for that user to type an id.
+AWAIT_ADD: dict[int, str] = {}
+
+ID_RE = re.compile(r"^\s*(-?\d+)\s*$")
+
+
+def parse_user_id(text: str) -> int | None:
+    m = ID_RE.match(text or "")
+    return int(m.group(1)) if m else None
+
+
+class AwaitPanelInput(filters.UpdateFilter):
+    """A plain text message from someone the panel is waiting on.
+
+    Lives in its own handler group, registered BEFORE the link handler, so the
+    id the admin types ("123456789") is consumed as a user id instead of being
+    parsed as a download link. PTB runs at most one handler per group, which is
+    exactly why this needs a group of its own.
+    """
+
+    def filter(self, update: Update) -> bool:
+        user = update.effective_user
+        msg = update.effective_message
+        return (
+            update.guest_message is None
+            and user is not None
+            and user.id in AWAIT_ADD
+            and msg is not None
+            and bool(msg.text)
+            and not msg.text.startswith("/")
+        )
+
+
+def panel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ افزودن کاربر", callback_data="adm:add"),
+         InlineKeyboardButton("➖ حذف کاربر", callback_data="adm:del")],
+        [InlineKeyboardButton("📋 فهرست کاربران", callback_data="adm:users"),
+         InlineKeyboardButton("🔄 بازخوانی users.json", callback_data="adm:refresh")],
+        [InlineKeyboardButton("ℹ️ وضعیت", callback_data="adm:status")],
+    ])
+
+
+def panel_text() -> str:
+    lines = ["👤 پنل مدیریت کاربران", "",
+             f"👑 مدیر اصلی: {ALLOWED_USER_ID}"]
+    if EXTRA_USERS:
+        lines.append("")
+        lines.append("✅ کاربران اضافه‌شده از پنل:")
+        for i, (uid, name) in enumerate(sorted(EXTRA_USERS.items()), 1):
+            lines.append(f"  {i}. {name or '—'}  ·  {uid}")
+    else:
+        lines.append("\n(هنوز کاربری از پنل اضافه نشده)")
+    if ENV_EXTRA_IDS:
+        lines.append("")
+        lines.append("🔧 کاربران env (ALLOWED_USER_IDS): "
+                     + ", ".join(str(i) for i in sorted(ENV_EXTRA_IDS)))
+    lines += ["",
+              "➕ افزودن: /add <شناسه> یا ریپلای /add روی پیام کاربر",
+              "➖ حذف:   /del <شناسه>",
+              "ℹ️ شناسهٔ خودت: /whoami"]
+    return "\n".join(lines)
+
+
+def status_text() -> str:
+    return "\n".join([
+        "⚙️ وضعیت ربات",
+        f"👥 کاربران مجاز: {len(allowed_ids())}",
+        f"👤 کاربران پنل (users.json): {len(EXTRA_USERS)}",
+        f"🔧 کاربران env: {len(ENV_EXTRA_IDS)}",
+        f"🌐 Guest Mode: {'روشن' if GUEST_MODE else 'خاموش'}",
+        f"📥 تحویل خودکار مهمان: {'روشن' if GUEST_DELIVER else 'خاموش'}",
+        f"🎬 کش فایل: {len(FILE_CACHE)} مورد",
+        f"⏳ تحویل مهمان در جریان: {len(GUEST_INFLIGHT)}",
+        f"⬇️ دانلود فعال: {len(ACTIVE)}",
+    ])
+
+
+async def _finish_add(update: Update, target: int, name: str = "") -> None:
+    if target == ALLOWED_USER_ID:
+        await update.effective_message.reply_text(
+            "👑 این شناسه متعلق به مدیر اصلیه.")
+        return
+    if not add_extra_user(target, name):
+        await update.effective_message.reply_text(
+            f"⚠️ {target} از قبل مجازه.")
+        return
+    await update.effective_message.reply_text(
+        f"✅ کاربر {target} اضافه شد.\n"
+        "حالا می‌تونه از ربات استفاده کنه.")
+
+
+async def _finish_del(update: Update, target: int) -> None:
+    if target == ALLOWED_USER_ID:
+        await update.effective_message.reply_text(
+            "❌ شناسهٔ مدیر اصلی رو نمی‌شه حذف کرد.")
+        return
+    if not remove_extra_user(target):
+        await update.effective_message.reply_text(
+            f"⚠️ {target} در فهرست پنل نیست."
+            + ("\n(کاربران env با /del حذف نمی‌شن — ALLOWED_USER_IDS رو ویرایش کن.)"
+               if target in ENV_EXTRA_IDS else ""))
+        return
+    await update.effective_message.reply_text(f"✅ کاربر {target} حذف شد.")
+
+
+async def cmd_whoami(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Open to everyone: this is how a stranger learns their id."""
+    user = update.effective_user
+    if user is None:
+        return
+    if user.id == ALLOWED_USER_ID:
+        role = "👑 مدیر اصلی"
+    elif user.id in allowed_ids():
+        role = "✅ کاربر مجاز"
+    else:
+        role = "🚫 دسترسی نداری"
+    text = f"شناسهٔ عددی تو: {user.id}\n{role}"
+    if user.id not in allowed_ids():
+        text += "\nاین شناسه رو به مدیر ربات بده تا از پنل اضافه‌ت کنه."
+    await update.message.reply_text(text)
+
+
+async def cmd_panel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await update.message.reply_text("🔒 فقط مدیر می‌تونه پنل رو باز کنه.")
+        return
+    await update.message.reply_text(panel_text(), reply_markup=panel_kb())
+
+
+async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await update.message.reply_text("🔒 فقط مدیر.")
+        return
+    await update.message.reply_text(panel_text())
+
+
+async def cmd_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await update.message.reply_text("🔒 فقط مدیر می‌تونه کاربر اضافه کنه.")
+        return
+    target = None
+    name = ""
+    if ctx.args:
+        target = parse_user_id(ctx.args[0])
+        if target is None:
+            await update.message.reply_text(
+                "❌ شناسهٔ عددی نامعتبره. مثال: /add 123456789")
+            return
+        name = " ".join(ctx.args[1:])
+    else:
+        rep = update.message.reply_to_message
+        if rep is not None and rep.from_user is not None and not rep.from_user.is_bot:
+            target, name = rep.from_user.id, rep.from_user.full_name
+    if target is None:
+        AWAIT_ADD[update.effective_user.id] = "add"
+        await update.message.reply_text(
+            "✏️ شناسهٔ عددی کاربر رو بفرست (خودش با /whoami می‌گیره).\n"
+            "برای لغو /cancel بزن.")
+        return
+    await _finish_add(update, target, name)
+
+
+async def cmd_del(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await update.message.reply_text("🔒 فقط مدیر می‌تونه کاربر حذف کنه.")
+        return
+    target = parse_user_id(ctx.args[0]) if ctx.args else None
+    if target is None:
+        AWAIT_ADD[update.effective_user.id] = "del"
+        await update.message.reply_text(
+            "✏️ شناسهٔ عددی کاربری که می‌خوای حذف کنی رو بفرست.\n"
+            "برای لغو /cancel بزن.")
+        return
+    await _finish_del(update, target)
+
+
+async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if AWAIT_ADD.pop(update.effective_user.id, None):
+        await update.message.reply_text("❎ لغو شد.")
+    else:
+        await update.message.reply_text("چیزی در انتظار نبود.")
+
+
+async def on_await_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Consume the id the panel is waiting for (its own handler group)."""
+    uid = update.effective_user.id
+    action = AWAIT_ADD.get(uid)
+    if not action:
+        return
+    text = update.message.text or ""
+    target = parse_user_id(text)
+    if target is None:
+        # A pasted link is a download request, not an id: drop the panel state
+        # and let it fall through to the normal link handler.
+        if extract_url(text):
+            AWAIT_ADD.pop(uid, None)
+            await update.message.reply_text(
+                "❎ حالت افزودن لغو شد — لینک دریافت شد.")
+            return
+        await update.message.reply_text(
+            "❌ فقط شناسهٔ عددی بفرست — مثال: 123456789\nبرای لغو /cancel بزن.")
+        return
+    AWAIT_ADD.pop(uid, None)
+    if action == "add":
+        await _finish_add(update, target)
+    else:
+        await _finish_del(update, target)
+
+
+async def on_panel_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Inline-button callbacks of the /panel message (admin only)."""
+    q = update.callback_query
+    if not is_owner(update):
+        await q.answer("🔒 فقط مدیر.", show_alert=True)
+        return
+    parts = (q.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "add":
+        AWAIT_ADD[q.from_user.id] = "add"
+        await q.answer()
+        await q.message.reply_text(
+            "✏️ شناسهٔ عددی کاربر رو بفرست (خودش با /whoami می‌گیره).\n"
+            "برای لغو /cancel بزن.")
+        return
+
+    if action == "del":
+        target = parse_user_id(parts[2]) if len(parts) > 2 else None
+        if target is None:
+            AWAIT_ADD[q.from_user.id] = "del"
+            await q.answer()
+            await q.message.reply_text(
+                "✏️ شناسهٔ عددی کاربری که می‌خوای حذف کنی رو بفرست.\n"
+                "برای لغو /cancel بزن.")
+            return
+        await q.answer()
+        await _finish_del(update, target)
+        return
+
+    if action == "users":
+        await q.answer()
+        await q.message.reply_text(panel_text())
+        return
+
+    if action == "refresh":
+        EXTRA_USERS.clear()
+        EXTRA_USERS.update(_load_extra_users())
+        await q.answer("users.json بازخوانی شد ✅", show_alert=True)
+        try:
+            await q.message.edit_text(panel_text(), reply_markup=panel_kb())
+        except TelegramError:
+            await q.message.reply_text(panel_text(), reply_markup=panel_kb())
+        return
+
+    if action == "status":
+        await q.answer()
+        await q.message.reply_text(status_text())
+        return
+
+    await q.answer()
 
 
 # ── Guest Mode (Bot API 10.0) ──────────────────────────────────────────
@@ -1239,27 +1598,31 @@ async def _guest_edit(ctx, inline_message_id: str | None, text: str) -> None:
         log.info("guest reply edit skipped: %s", exc)
 
 
-def _msg_file_id(sent) -> tuple[str | None, str | None]:
-    """(file_id, kind) of the media carried by a sent message, if any."""
-    if sent is None:
-        return None, None
-    if getattr(sent, "video", None):
-        return sent.video.file_id, "video"
-    if getattr(sent, "photo", None):
-        return sent.photo[-1].file_id, "photo"
-    if getattr(sent, "audio", None):
-        return sent.audio.file_id, "audio"
-    if getattr(sent, "document", None):
-        return sent.document.file_id, "document"
-    return None, None
+def _url_content_length(url: str) -> int | None:
+    """Best-effort Content-Length of a remote stream (HEAD). None = unknown."""
+    try:
+        req = urllib.request.Request(url, method="HEAD",
+                                     headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.headers.get("Content-Length")
+            return int(raw) if raw and raw.isdigit() else None
+    except Exception:
+        return None
 
 
 def _guest_fetch(url: str, note: str) -> dict:
-    """Blocking download for the guest pipeline (runs in a worker thread).
+    """Blocking resolution of a PUBLIC stream URL (runs in a worker thread).
 
-    Returns {"paths", "tmpdir", "kind" ("video"|"photo"|"text"), "caption",
-    "error"}. Mirrors the private-chat pipeline: X photos become an album, X
-    videos are height-capped, everything else goes through yt-dlp.
+    Nothing is downloaded to disk and nothing is uploaded to a chat: the
+    result carries a direct HTTP URL that Telegram itself fetches when the
+    guest reply is upgraded with editMessageMedia.
+
+      * X photos  -> the first pbs.twimg.com photo URL
+      * X video   -> a video.twimg.com variant (size-fit under 50 MB)
+      * other     -> a single progressive stream from `yt-dlp -g`
+
+    Returns {"kind": "video"|"photo"|"text", "url", "width", "height",
+    "duration", "caption"} or {"error": ...}.
     """
     own = user_note(note)
     xm = X_URL_RE.search(url or "")
@@ -1267,167 +1630,128 @@ def _guest_fetch(url: str, note: str) -> dict:
         tid = xm.group(1)
         photos, videos = x_media_urls(tid)
         if photos:
-            paths, failed = download_x_photos(photos)
-            if not paths:
-                return {"error": "دانلود عکس‌ها شکست خورد (twimg در دسترس نیست)."}
             cap = own or sanitize_caption(x_tweet_caption(tid))
             selfrep = x_self_reply_continuation(tid)
             if selfrep:
                 cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
-            return {"paths": paths, "tmpdir": os.path.dirname(paths[0]),
-                    "kind": "photo", "caption": _link_safe_truncate(cap),
-                    "failed": failed}
-        if videos:
-            path, err = download_x_video(tid, 1080)
-            if err or not path:
-                return {"error": err or "دانلود ویدیو شکست خورد."}
-            cap = own or sanitize_caption(x_tweet_caption(tid))
-            selfrep = x_self_reply_continuation(tid)
-            if selfrep:
-                cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
-            return {"paths": [path], "tmpdir": None, "kind": "video",
+            return {"kind": "photo", "url": photos[0],
                     "caption": _link_safe_truncate(cap)}
+        variant = _pick_x_video_variant(x_video_variants(tid))
+        if variant:
+            cap = own or sanitize_caption(x_tweet_caption(tid))
+            selfrep = x_self_reply_continuation(tid)
+            if selfrep:
+                cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
+            return {"kind": "video", "url": variant["url"],
+                    "width": variant.get("width") or 0,
+                    "height": variant.get("height") or 0,
+                    "duration": variant.get("duration") or 0,
+                    "caption": _link_safe_truncate(cap)}
+        if videos:
+            return {"error": "ویدیویی برای این پست پیدا نکردم (خصوصی/حذف‌شده یا API در دسترس نیست)."}
         # text-only post: the "media" is the post text itself
         thread = x_thread_texts(tid)
         body = ("\n\n".join(thread) if thread
                 else (own or sanitize_caption(x_tweet_caption(tid))))
         if not body:
             return {"error": "این پست ویدیو یا عکسی نداره (خصوصی/حذف‌شده یا API در دسترس نیست)."}
-        return {"paths": [], "tmpdir": None, "kind": "text",
-                "caption": _link_safe_truncate(body, 4000)}
+        return {"kind": "text", "caption": _link_safe_truncate(body, 4000)}
 
-    path, err, post_caption = run_ytdlp(url, GUEST_QUALITY, False)
-    if err:
-        return {"error": err}
-    if not path or not os.path.isfile(path):
-        return {"error": "دانلود انجام نشد (لینک نامعتبر یا مسدود)."}
-    cap = own or post_caption or os.path.splitext(os.path.basename(path))[0][:60]
-    return {"paths": [path], "tmpdir": None, "kind": "video",
-            "caption": _link_safe_truncate(cap)}
+    # Resolve ONE progressive (video+audio in a single file) stream URL.
+    cmd = [
+        YTDLP,
+        "--no-playlist",
+        "--no-warnings",
+        "--socket-timeout", "30",
+        "-g",
+        "-f", "best[ext=mp4]/best",
+    ]
+    cookies_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "cookies.txt")
+    if os.path.isfile(cookies_file):
+        cmd += ["--cookies", cookies_file]
+    cmd.append(url)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        return {"error": "پیدا کردن لینک مستقیم بیش از حد طول کشید — دوباره تلاش کن."}
+    if out.returncode != 0 or not out.stdout.strip():
+        return {"error": "این لینک رو نتونستم پردازش کنم — روی دکمه بزن."}
+    link = out.stdout.strip().splitlines()[-1].strip()
+    if not link.startswith(("http://", "https://")):
+        return {"error": "لینک مستقیم معتبر نبود — روی دکمه بزن."}
+    size = _url_content_length(link)
+    if size and size > TG_FILE_LIMIT:
+        return {"error": (f"فایل {size // (1024 * 1024)}MB است — بزرگ‌تر از سقف "
+                          "۵۰MB تلگرام.\nروی دکمه بزن تا با کیفیت پایین‌تر بیاد.")}
+    return {"kind": "video", "url": link, "width": 0, "height": 0,
+            "duration": 0, "caption": _link_safe_truncate(own)}
 
 
-async def _guest_send_pv(ctx, chat_id: int, work: dict) -> list | None:
-    """Upload the downloaded media into a private chat. Returns [Message]."""
-    kind, cap, paths = work["kind"], work["caption"], work["paths"]
-    if kind == "photo":
-        handles = [open(p, "rb") for p in paths[:TG_ALBUM_LIMIT]]
-        media = [InputMediaPhoto(media=h, caption=(cap if i == 0 else None))
-                 for i, h in enumerate(handles)]
-        try:
-            return list(await ctx.bot.send_media_group(chat_id, media))
-        finally:
-            for h in handles:
-                h.close()
-    size = os.path.getsize(paths[0])
-    with open(paths[0], "rb") as fh:
-        if size > TG_FILE_LIMIT:
-            return [await ctx.bot.send_document(chat_id, document=fh, caption=cap)]
-        return [await ctx.bot.send_video(chat_id, video=fh, caption=cap,
-                                         supports_streaming=True)]
-
-
-async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
-                         sent: list | None) -> None:
-    """Turn the placeholder guest reply into the real file.
+async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict) -> None:
+    """Turn the placeholder guest reply into the real media — BY URL.
 
     The guest reply is an inline message, so editMessageMedia works without
-    being a member of that chat. Without a file_id (guest never started the
-    bot and nothing was uploaded) the deep-link button simply stays put.
+    being a member of that chat. Telegram fetches the public stream URL
+    itself: no file is downloaded here, and NOTHING is ever sent into a
+    private chat (neither the admin's nor the guest's).
+
+    The deep-link button is deliberately LEFT IN PLACE as a fallback — it is
+    only ever sent when the reader taps it themselves, and it covers the
+    cases Telegram cannot fetch (multi-photo albums, expired/geo-blocked
+    streams, files over the bot upload limit).
     """
     if not inline_message_id:
         return
-    fid, kind = _msg_file_id(sent[0] if sent else None)
-    if not fid:
-        log.info("guest inline kept as link (no file_id for %s)", work.get("kind"))
-        return
-    cap = work["caption"]
-    if kind == "photo":
-        media = InputMediaPhoto(media=fid, caption=cap)
+    kind = work.get("kind")
+    cap = work.get("caption") or None
+    if kind == "video":
+        media = InputMediaVideo(
+            media=work["url"], caption=cap,
+            width=work.get("width") or None,
+            height=work.get("height") or None,
+            duration=work.get("duration") or None,
+            supports_streaming=True)
+    elif kind == "photo":
+        media = InputMediaPhoto(media=work["url"], caption=cap)
     else:
-        media = InputMediaVideo(media=fid, caption=cap, supports_streaming=True)
+        return
     try:
         await ctx.bot.edit_message_media(
             media, inline_message_id=inline_message_id)
+        log.info("guest reply upgraded in place (%s, by URL)", kind)
     except TelegramError as exc:
         log.info("guest inline upgrade failed: %s", exc)
-        return
-    # The file is right here now — drop the deep-link button.
-    try:
-        await ctx.bot.edit_message_reply_markup(
-            inline_message_id=inline_message_id,
-            reply_markup=InlineKeyboardMarkup([]))
-    except TelegramError:
-        pass
 
 
-async def _guest_deliver(ctx, url: str, note: str, guest_uid: int,
+async def _guest_deliver(ctx, url: str, note: str,
                          inline_message_id: str | None):
-    """Background delivery: download → guest's private chat → upgrade reply."""
+    """Background: resolve a public stream URL and upgrade the inline reply.
+
+    This reply is the ONLY place guest content ever appears. Nothing is sent
+    to any private chat — not the admin's, not the guest's. When no direct
+    URL can be resolved, the deep-link button simply stays on the reply.
+    """
     key = cache_key(url)
     GUEST_INFLIGHT.add(key)
-    work = None
-    tmpdir = None
     try:
         await _guest_edit(ctx, inline_message_id,
-                          "⏳ در حال دانلود و تحویل به پیوی شما…")
+                          "⏳ دارم لینک مستقیم رو آماده می‌کنم…")
         work = await asyncio.to_thread(_guest_fetch, url, note)
-        tmpdir = work.get("tmpdir")
         if work.get("error"):
             await _guest_edit(ctx, inline_message_id, f"❌ {work['error']}")
             return
-
-        if work["kind"] != "text" and work["paths"]:
-            size = os.path.getsize(work["paths"][0])
-            if size > DOC_LIMIT:
-                await _guest_edit(
-                    ctx, inline_message_id,
-                    f"❌ فایل {size // (1024 * 1024)}MB است — بزرگ‌تر از سقف "
-                    "۵۰MB تلگرام.\nروی دکمه بزن تا با کیفیت پایین‌تر بیاد.")
-                return
-
         if work["kind"] == "text":
-            # Text-only post: the guest's PV gets it, the reply shows it too.
-            try:
-                await ctx.bot.send_message(guest_uid, work["caption"])
-            except TelegramError as exc:
-                log.info("guest pv text delivery failed: %s", exc)
+            # Text-only post: show the text right in the guest reply.
             await _guest_edit(ctx, inline_message_id, work["caption"])
             return
-
-        sent = None
-        # 1) the guest's own private chat — the requested delivery place
-        try:
-            sent = await _guest_send_pv(ctx, guest_uid, work)
-            log.info("guest delivered %s -> pv %s", url, guest_uid)
-        except TelegramError as exc:
-            log.info("guest pv delivery to %s failed: %s", guest_uid, exc)
-        # 2) the guest may never have started the bot: stage the upload through
-        #    the owner's chat so the file_id can still upgrade the reply.
-        if not sent and guest_uid != ALLOWED_USER_ID:
-            try:
-                sent = await _guest_send_pv(ctx, ALLOWED_USER_ID, work)
-                log.info("guest delivered %s -> owner pv (fallback)", url)
-            except TelegramError as exc:
-                log.info("guest fallback to owner failed: %s", exc)
-
-        if sent:
-            remember_file(url, sent[0])
-        await _guest_upgrade(ctx, inline_message_id, work, sent)
+        await _guest_upgrade(ctx, inline_message_id, work)
     except Exception:
         log.exception("guest delivery failed for %s", url)
         await _guest_edit(
             ctx, inline_message_id,
-            "❌ دانلود ناموفق بود — روی دکمه بزن تا توی پیوی امتحان کنی.")
+            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی.")
     finally:
-        if work:
-            for p in work.get("paths") or []:
-                try:
-                    if p and os.path.isfile(p):
-                        os.remove(p)
-                except OSError:
-                    pass
-        if tmpdir:
-            cleanup_dir(tmpdir)
         GUEST_INFLIGHT.discard(key)
 
 
@@ -1445,7 +1769,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not guest_allowed(user.id):
         if GUEST_DENY_NOTICE:
             await _guest_reply(
-                ctx, msg, "🔒 این ربات خصوصیه و فقط مالکش می‌تونه صداش کنه.")
+                ctx, msg, "🔒 این ربات خصوصیه و فقط کاربران مجازش می‌تونن صداش بزنن.")
         return
 
     now = time.time()
@@ -1480,9 +1804,9 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     link = f"https://t.me/{username}?start={token}"
     if GUEST_DELIVER:
         text = (
-            "🎬 لینک دریافت شد — ⏳ دارم دانلود می‌کنم.\n"
-            "فایل به‌زودی همین‌جا و توی پیویت تحویل داده می‌شه؛ "
-            "اگه دیر شد، روی دکمه بزن."
+            "🎬 لینک دریافت شد — ⏳ دارم آماده‌اش می‌کنم.\n"
+            "همین‌جا به‌صورت خودکار نمایش داده می‌شه؛ "
+            "اگه دیر شد یا کامل نبود، روی دکمه بزن."
         )
     else:
         text = (
@@ -1494,7 +1818,8 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         InlineQueryResultArticle(
             id=result_id,
             title="XD Downloader",
-            description="دریافت فایل در پیوی ربات",
+            description=("نمایش خودکار همین‌جا + دکمهٔ پیوی"
+                        if GUEST_DELIVER else "دریافت فایل در پیوی ربات"),
             input_message_content=InputTextMessageContent(text),
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("📥 دریافت در پیوی", url=link)]]),
@@ -1503,14 +1828,14 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     log.info("guest reply: deep link %s -> chat %s", url, msg.chat.id)
 
     # Exactly ONE answerGuestQuery per mention — everything after this point
-    # happens in the background: download, deliver into the guest's private
-    # chat, then upgrade this very reply into the real media.
+    # happens in the background: resolve a public stream URL and upgrade this
+    # very reply into the real media. No private chat is ever written to.
     if not GUEST_DELIVER:
         return
     if cache_key(url) in GUEST_INFLIGHT:
         log.info("guest delivery already in flight for %s", url)
         return
-    _spawn(_guest_deliver(ctx, url, note, user.id,
+    _spawn(_guest_deliver(ctx, url, note,
                           getattr(sent, "inline_message_id", None)))
 
 
@@ -1530,7 +1855,7 @@ async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Link handling (shared by direct messages and guest deep links) ──────
 async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
+    if not is_allowed(update):
         return
     await handle_link(update, ctx, update.message.text or "")
 
@@ -1618,7 +1943,7 @@ async def do_ig_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE, username
 
 async def on_dp(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/dp <username> یا /dp <لینک پروفایل> → عکس پروفایل اینستاگرام"""
-    if not is_owner(update):
+    if not is_allowed(update):
         return
     text = (update.message.text or "").split(maxsplit=1)
     arg = text[1].strip() if len(text) > 1 else ""
@@ -1907,7 +2232,7 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
 
 
 async def on_mp3(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
+    if not is_allowed(update):
         return
     url = extract_url(update.message.text or "")
     if not url:
@@ -1919,8 +2244,8 @@ async def on_mp3(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_quality_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     chat_id = q.message.chat_id
-    if chat_id != ALLOWED_USER_ID and q.from_user.id != ALLOWED_USER_ID:
-        await q.answer("🔒 فقط مالک.", show_alert=True)
+    if not is_allowed(update):
+        await q.answer("🔒 دسترسی نداری.", show_alert=True)
         return
     pending = PENDING_URL.pop(chat_id, None)
     if not pending:
@@ -2013,6 +2338,10 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
 
 def main():
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
+    # Panel id-input (group -2) runs before the guest handler (-1) and before
+    # every regular handler (0+): the id the admin types must never be parsed
+    # as a download link. The guest_message guard keeps guest mentions out.
+    app.add_handler(MessageHandler(AwaitPanelInput(), on_await_input), group=-2)
     # Guest Mode first (group -1) so a mention in a foreign chat never reaches
     # the regular message handlers, which would reply into an unwritable chat.
     if GUEST_MODE:
@@ -2021,6 +2350,14 @@ def main():
     app.add_handler(CommandHandler("help", start))
     app.add_handler(CommandHandler("mp3", on_mp3))
     app.add_handler(CommandHandler("dp", on_dp))
+    # ── Admin panel (multi-user access) ──
+    app.add_handler(CommandHandler("panel", cmd_panel))
+    app.add_handler(CommandHandler("add", cmd_add))
+    app.add_handler(CommandHandler("del", cmd_del))
+    app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("whoami", cmd_whoami))
+    app.add_handler(CallbackQueryHandler(on_panel_cb, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_quality_pick, pattern=r"^q:"))
     app.add_handler(CallbackQueryHandler(on_share, pattern=r"^share:"))
     # Reply-keyboard mode buttons (plain text, no URL) — before the link handler.

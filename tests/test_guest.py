@@ -1,0 +1,754 @@
+"""Offline checks for Guest Mode + multi-user panel in bot.py (no network)."""
+import asyncio
+import json
+import os
+import sys
+import tempfile
+from types import SimpleNamespace
+
+os.environ.setdefault("XD_DOWNLOAD_DIR", tempfile.gettempdir())
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import bot  # noqa: E402
+from telegram import Bot, Update  # noqa: E402
+from telegram.error import BadRequest, Forbidden  # noqa: E402
+
+# Existing tests exercise the deep-link flow only; the background delivery
+# path gets its own test below (it needs fake fetches, not real downloads).
+bot.GUEST_DELIVER = False
+
+BOT = Bot("123456:ABCDEF")
+OWNER = bot.ALLOWED_USER_ID
+FAILS = []
+
+
+def check(name, cond):
+    print(("PASS " if cond else "FAIL ") + name)
+    if not cond:
+        FAILS.append(name)
+
+
+def mk_update(text, *, uid=OWNER, chat_type="private", reply_text=None, qid="gq1"):
+    msg = {
+        "message_id": 10,
+        "date": 1700000000,
+        "chat": {"id": uid, "type": chat_type, "first_name": "X"},
+        "from": {"id": uid, "is_bot": False, "first_name": "Owner"},
+        "text": text,
+        "guest_query_id": qid,
+    }
+    if reply_text is not None:
+        msg["reply_to_message"] = {
+            "message_id": 9,
+            "date": 1700000000,
+            "chat": {"id": uid, "type": chat_type, "first_name": "X"},
+            "from": {"id": 999, "is_bot": False, "first_name": "Other"},
+            "text": reply_text,
+        }
+    return Update.de_json({"update_id": 1, "guest_message": msg}, BOT)
+
+
+def mk_plain(uid, text, *, guest=False, chat_type="private"):
+    """A regular (non-guest, or guest) message update."""
+    msg = {
+        "message_id": 2,
+        "date": 1700000000,
+        "chat": {"id": uid, "type": chat_type},
+        "from": {"id": uid, "is_bot": False, "first_name": "U"},
+        "text": text,
+    }
+    if guest:
+        msg["guest_query_id"] = "gq9"
+        return Update.de_json({"update_id": 5, "guest_message": msg}, BOT)
+    return Update.de_json({"update_id": 5, "message": msg}, BOT)
+
+
+class FakeBot:
+    username = "xdbot"
+
+    def __init__(self, reject_cached=False):
+        self.calls = []
+        self.reject_cached = reject_cached
+
+    async def answer_guest_query(self, guest_query_id, result, **kw):
+        if self.reject_cached and type(result).__name__.startswith("InlineQueryResultCached"):
+            raise BadRequest("cached results not allowed here")
+        self.calls.append((guest_query_id, result))
+        return SimpleNamespace(inline_message_id="im1")
+
+    async def get_me(self):
+        return SimpleNamespace(username="xdbot")
+
+
+def mk_await(uid, text):
+    """A lightweight update for the panel's awaiting-input handler."""
+    msg = SimpleNamespace(text=text, replies=[])
+
+    async def reply_text(t, **kw):
+        msg.replies.append(t)
+
+    msg.reply_text = reply_text
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=uid),
+        effective_message=msg,
+        message=msg,
+        guest_message=None,
+    )
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_parse_and_filter():
+    upd = mk_update("@xdbot https://example.com/a")
+    check("update parses guest_message", upd.guest_message is not None)
+    check("guest_query_id parsed", upd.guest_message.guest_query_id == "gq1")
+    check("effective_message is the guest message", upd.effective_message is not None)
+    check("GuestUpdateFilter matches", bot.GuestUpdateFilter().check_update(upd) is True)
+
+    plain = mk_plain(1, "hi")
+    check("GuestUpdateFilter ignores plain messages",
+          not bot.GuestUpdateFilter().check_update(plain))
+
+
+def test_deep_link_flow():
+    bot.GUEST_TOKENS.clear()
+    bot.GUEST_LAST.clear()
+    fake = FakeBot()
+    ctx = SimpleNamespace(bot=fake)
+    upd = mk_update("@xdbot look at this https://example.com/video?x=1")
+    run(bot._handle_guest(upd, ctx))
+    check("one guest reply", len(fake.calls) == 1)
+    qid, res = fake.calls[0]
+    check("reply uses guest_query_id", qid == "gq1")
+    check("result is article", type(res).__name__ == "InlineQueryResultArticle")
+    check("article has text", bool(res.input_message_content.message_text))
+    kb = res.reply_markup
+    url = kb.inline_keyboard[0][0].url if kb else ""
+    check("deep link button", "https://t.me/xdbot?start=g_" in (url or ""))
+    check("token stored", len(bot.GUEST_TOKENS) == 1)
+    rec = next(iter(bot.GUEST_TOKENS.values()))
+    check("stored url", rec["url"].startswith("https://example.com/video"))
+    check("note cleaned of mention+url",
+          "@" not in rec["note"] and "http" not in rec["note"])
+
+    token = next(iter(bot.GUEST_TOKENS))
+    check("redeem wrong user rejected", bot.redeem_guest_token(token, 42) is None)
+    check("redeem owner ok", bot.redeem_guest_token(token, OWNER) is not None)
+    check("token single use", bot.redeem_guest_token(token, OWNER) is None)
+
+
+def test_no_url_and_reply():
+    bot.GUEST_LAST.clear()
+    fake = FakeBot()
+    ctx = SimpleNamespace(bot=fake)
+    run(bot._handle_guest(mk_update("@xdbot hello there"), ctx))
+    check("no-url gets hint", len(fake.calls) == 1 and "لینک" in
+          (fake.calls[0][1].input_message_content.message_text or ""))
+
+    bot.GUEST_LAST.clear()
+    fake = FakeBot()
+    run(bot._handle_guest(
+        mk_update("@xdbot", reply_text="watch https://example.com/replied"),
+        SimpleNamespace(bot=fake)))
+    check("url taken from replied message", len(fake.calls) == 1)
+    stored = list(bot.GUEST_TOKENS.values())[-1]["url"]
+    check("replied url stored", stored == "https://example.com/replied")
+
+
+def test_access_rules():
+    bot.GUEST_LAST.clear()
+    fake = FakeBot()
+    ctx = SimpleNamespace(bot=fake)
+    run(bot._handle_guest(mk_update("@xdbot https://e.com/x", uid=777), ctx))
+    check("stranger ignored (deny notice off)", not fake.calls)
+
+    bot.GUEST_DENY_NOTICE = True
+    run(bot._handle_guest(mk_update("@xdbot https://e.com/x", uid=777), ctx))
+    bot.GUEST_DENY_NOTICE = False
+    check("stranger gets notice when enabled", len(fake.calls) == 1)
+
+    bot.GUEST_LAST.clear()
+    group = mk_update("@xdbot https://e.com/x", chat_type="supergroup")
+    fake2 = FakeBot()
+    ctx2 = SimpleNamespace(bot=fake2)
+    run(bot._handle_guest(group, ctx2))
+    check("group ignored by default", not fake2.calls)
+    bot.GUEST_ALLOW_GROUPS = True
+    run(bot._handle_guest(group, ctx2))
+    bot.GUEST_ALLOW_GROUPS = False
+    check("group works when enabled", len(fake2.calls) == 1)
+
+
+def test_cached_direct():
+    bot.GUEST_LAST.clear()
+    fake = FakeBot()
+    ctx = SimpleNamespace(bot=fake)
+    url = "https://example.com/cached"
+    bot.FILE_CACHE.clear()
+    bot.FILE_CACHE[url] = {"kind": "video", "file_id": "FID123", "caption": "cap"}
+    run(bot._handle_guest(mk_update(f"@xdbot {url}"), ctx))
+    check("cached video result sent", len(fake.calls) == 1 and
+          type(fake.calls[0][1]).__name__ == "InlineQueryResultCachedVideo")
+    check("cached result uses file_id", fake.calls[0][1].video_file_id == "FID123")
+
+    bot.GUEST_LAST.clear()
+    rejecting = FakeBot(reject_cached=True)
+    run(bot._handle_guest(mk_update(f"@xdbot {url}"), SimpleNamespace(bot=rejecting)))
+    check("fallback to article when cached rejected", len(rejecting.calls) == 1 and
+          type(rejecting.calls[0][1]).__name__ == "InlineQueryResultArticle")
+    bot.FILE_CACHE.clear()
+
+
+def test_cache_helper():
+    bot.FILE_CACHE.clear()
+    sent = SimpleNamespace(video=SimpleNamespace(file_id="V1"),
+                           audio=None, document=None, caption="hello")
+    bot.remember_file("https://e.com/1", sent)
+    check("remember_file stores video", bot.FILE_CACHE["https://e.com/1"]["file_id"] == "V1")
+    check("cached_guest_result builds result",
+          type(bot.cached_guest_result("https://e.com/1", "r1")).__name__ ==
+          "InlineQueryResultCachedVideo")
+    check("cached_guest_result miss is None",
+          bot.cached_guest_result("https://e.com/none", "r1") is None)
+    bot.remember_file("https://x.com/someone/status/999?s=20", sent)
+    check("x links share one cache key", "x:999" in bot.FILE_CACHE)
+    check("x link variants hit the cache",
+          bot.cached_guest_result("https://twitter.com/other/status/999", "r2") is not None)
+    bot.FILE_CACHE.clear()
+
+
+class DeliverBot(FakeBot):
+    """Fake bot covering every API the background guest delivery path uses."""
+
+    def __init__(self, pv_fails=()):
+        super().__init__()
+        self.pv_fails = set(pv_fails)     # chats whose upload would raise Forbidden
+        self.sent = []                    # (chat_id, kind) — must stay EMPTY
+        self.text_edits = []              # (text, inline_message_id)
+        self.media_edits = []             # (media, inline_message_id)
+        self.markup_edits = []            # inline_message_id
+
+    async def edit_message_text(self, text, **kw):
+        self.text_edits.append((text, kw.get("inline_message_id")))
+        return True
+
+    async def edit_message_media(self, media, **kw):
+        self.media_edits.append((media, kw.get("inline_message_id")))
+        return True
+
+    async def edit_message_reply_markup(self, **kw):
+        self.markup_edits.append(kw.get("inline_message_id"))
+        return True
+
+    async def send_message(self, chat_id, text, **kw):
+        self.sent.append((chat_id, "text"))
+        return SimpleNamespace(text=text)
+
+    async def _blocked(self, chat_id):
+        if chat_id in self.pv_fails:
+            raise Forbidden("bot can't initiate conversation with a user")
+
+    async def send_video(self, chat_id, video=None, caption=None, **kw):
+        await self._blocked(chat_id)
+        self.sent.append((chat_id, "video"))
+        return SimpleNamespace(video=SimpleNamespace(file_id=f"VID{chat_id}"),
+                               photo=None, audio=None, document=None,
+                               caption=caption)
+
+    async def send_document(self, chat_id, document=None, caption=None, **kw):
+        await self._blocked(chat_id)
+        self.sent.append((chat_id, "document"))
+        return SimpleNamespace(document=SimpleNamespace(file_id=f"DOC{chat_id}"),
+                               video=None, photo=None, audio=None,
+                               caption=caption)
+
+    async def send_media_group(self, chat_id, media, **kw):
+        await self._blocked(chat_id)
+        self.sent.append((chat_id, "album"))
+        return [SimpleNamespace(photo=[SimpleNamespace(file_id=f"PH{i}")],
+                                video=None, audio=None, document=None,
+                                caption=None)
+                for i in range(len(media))]
+
+
+def test_no_pv_delivery_helpers():
+    """Regression guards for the bug: guest content must never hit a PV."""
+    src = open(bot.__file__, encoding="utf-8").read()
+    check("_guest_send_pv removed", not hasattr(bot, "_guest_send_pv"))
+    check("_msg_file_id removed", not hasattr(bot, "_msg_file_id"))
+    check("no PV-upload helper in source", "_guest_send_pv" not in src)
+    check("no owner-PV fallback in source", "owner pv (fallback)" not in src)
+    check("no send_media_group in the guest path",
+          "send_media_group(chat_id" not in src.split("def _guest_fetch")[1].split("async def _handle_guest")[0])
+
+
+def test_guest_delivery():
+    bot.GUEST_LAST.clear()
+    bot.FILE_CACHE.clear()
+    bot.GUEST_INFLIGHT.clear()
+    bot.GUEST_DELIVER = True
+    orig_fetch = bot._guest_fetch
+    orig_ids = bot.GUEST_ALLOWED_IDS
+    base = "https://example.com/"
+
+    async def scenario():
+        # --- A) video resolved as a PUBLIC URL: upgrade only, zero sends ----
+        url = base + "a"
+        bot._guest_fetch = lambda u, n: {"kind": "video",
+                                         "url": "https://cdn.example/a.mp4",
+                                         "width": 1280, "height": 720,
+                                         "duration": 12, "caption": "cap"}
+        fake = DeliverBot()
+        await bot._handle_guest(mk_update(f"@xdbot {url}"), SimpleNamespace(bot=fake))
+        check("A: exactly one guest reply", len(fake.calls) == 1)
+        kb = fake.calls[0][1].reply_markup
+        check("A: deep-link button still posted", "start=g_" in kb.inline_keyboard[0][0].url)
+        tasks = list(bot._GUEST_TASKS)
+        check("A: delivery task spawned", len(tasks) == 1)
+        if tasks:
+            await tasks[0]
+        check("A: progress edit on the inline reply",
+              fake.text_edits and "آماده" in fake.text_edits[0][0])
+        check("A: NOTHING sent to any chat", not fake.sent)
+        check("A: inline reply upgraded to video",
+              len(fake.media_edits) == 1 and fake.media_edits[0][1] == "im1")
+        media = fake.media_edits[0][0]
+        check("A: upgrade carries the public URL",
+              type(media).__name__ == "InputMediaVideo"
+              and media.media == "https://cdn.example/a.mp4"
+              and media.supports_streaming is True)
+        check("A: deep-link button kept as fallback", not fake.markup_edits)
+        check("A: file_id NOT cached (nothing was uploaded)",
+              url not in bot.FILE_CACHE)
+        check("A: inflight marker released", not bot.GUEST_INFLIGHT)
+        check("A: no task left behind", not bot._GUEST_TASKS)
+
+        # --- B) a stranger guest: the bug — must NEVER reach a private chat -
+        url = base + "b"
+        bot.GUEST_ALLOWED_IDS = {777}
+        bot.GUEST_LAST.clear()
+        bot._guest_fetch = lambda u, n: {"kind": "video",
+                                         "url": "https://cdn.example/b.mp4",
+                                         "width": 0, "height": 0,
+                                         "duration": 0, "caption": "cap"}
+        fake = DeliverBot(pv_fails={777, bot.ALLOWED_USER_ID})
+        await bot._handle_guest(mk_update(f"@xdbot {url}", uid=777),
+                                SimpleNamespace(bot=fake))
+        tasks = list(bot._GUEST_TASKS)
+        if tasks:
+            await tasks[0]
+        check("B: no send to the guest's chat", not any(c == 777 for c, _ in fake.sent))
+        check("B: no send to the admin's chat (the bug)",
+              not any(c == bot.ALLOWED_USER_ID for c, _ in fake.sent))
+        check("B: nothing sent at all", not fake.sent)
+        check("B: guest reply still upgraded", len(fake.media_edits) == 1)
+        bot.GUEST_ALLOWED_IDS = orig_ids
+
+        # --- C) X photo post: first photo by URL, album kept behind the link -
+        url = base + "c"
+        bot.GUEST_LAST.clear()
+        bot.FILE_CACHE.clear()
+        bot._guest_fetch = lambda u, n: {"kind": "photo",
+                                         "url": "https://pbs.example/1.jpg",
+                                         "caption": "pics"}
+        fake = DeliverBot()
+        await bot._handle_guest(mk_update(f"@xdbot {url}"), SimpleNamespace(bot=fake))
+        tasks = list(bot._GUEST_TASKS)
+        if tasks:
+            await tasks[0]
+        check("C: album NOT sent to any chat", not fake.sent)
+        check("C: inline reply upgraded to a photo",
+              len(fake.media_edits) == 1 and
+              type(fake.media_edits[0][0]).__name__ == "InputMediaPhoto")
+        check("C: photo uses the public URL",
+              fake.media_edits[0][0].media == "https://pbs.example/1.jpg")
+        check("C: deep-link button kept (full album)", not fake.markup_edits)
+
+        # --- D) resolution failure is reported in the guest chat ------------
+        url = base + "d"
+        bot.GUEST_LAST.clear()
+        bot._guest_fetch = lambda u, n: {"error": "boom"}
+        fake = DeliverBot()
+        await bot._handle_guest(mk_update(f"@xdbot {url}"), SimpleNamespace(bot=fake))
+        tasks = list(bot._GUEST_TASKS)
+        if tasks:
+            await tasks[0]
+        check("D: error surfaced in the inline reply",
+              any("boom" in t for t, _ in fake.text_edits))
+        check("D: no bogus upload", not fake.sent)
+        check("D: reply not replaced by media", not fake.media_edits)
+        check("D: deep-link button kept", not fake.markup_edits)
+
+        # --- E) a second mention of the same URL does not double-resolve ----
+        url = base + "e"
+        bot.GUEST_LAST.clear()
+        bot.GUEST_INFLIGHT.add(bot.cache_key(url))
+        fake = DeliverBot()
+        await bot._handle_guest(mk_update(f"@xdbot {url}"), SimpleNamespace(bot=fake))
+        check("E: reply still posted", len(fake.calls) == 1)
+        check("E: no second delivery while in flight", not bot._GUEST_TASKS)
+        bot.GUEST_INFLIGHT.discard(bot.cache_key(url))
+
+        # --- F) text-only X post: text shown inline, nothing sent ------------
+        url = base + "f"
+        bot.GUEST_LAST.clear()
+        bot.FILE_CACHE.clear()
+        bot._guest_fetch = lambda u, n: {"kind": "text", "caption": "just text"}
+        fake = DeliverBot()
+        await bot._handle_guest(mk_update(f"@xdbot {url}"), SimpleNamespace(bot=fake))
+        tasks = list(bot._GUEST_TASKS)
+        if tasks:
+            await tasks[0]
+        check("F: text posted inline",
+              any("just text" in t for t, _ in fake.text_edits))
+        check("F: nothing sent to a chat", not fake.sent)
+        check("F: no media edit for text", not fake.media_edits)
+
+    run(scenario())
+
+    bot._guest_fetch = orig_fetch
+    bot.GUEST_ALLOWED_IDS = orig_ids
+    bot.GUEST_DELIVER = False
+    bot.GUEST_INFLIGHT.clear()
+    bot.FILE_CACHE.clear()
+
+
+def test_multi_user():
+    orig_file, orig_extra, orig_env = bot.USERS_FILE, dict(bot.EXTRA_USERS), set(bot.ENV_EXTRA_IDS)
+    bot.USERS_FILE = os.path.join(tempfile.mkdtemp(prefix="xd-users-"), "users.json")
+    bot.EXTRA_USERS.clear()
+    bot.ENV_EXTRA_IDS = set()
+    try:
+        check("admin alone at first", bot.allowed_ids() == {OWNER})
+        check("add user", bot.add_extra_user(111, "Ali"))
+        check("panel user is allowed", 111 in bot.allowed_ids())
+        check("duplicate add rejected", not bot.add_extra_user(111))
+        check("users.json created", os.path.isfile(bot.USERS_FILE))
+        with open(bot.USERS_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        check("users.json shape", data["users"]["111"]["name"] == "Ali")
+
+        bot.EXTRA_USERS.clear()
+        bot.EXTRA_USERS.update(bot._load_extra_users())
+        check("users.json reloads", bot.EXTRA_USERS.get(111) == "Ali")
+
+        upd_owner = SimpleNamespace(effective_user=SimpleNamespace(id=OWNER))
+        upd_user = SimpleNamespace(effective_user=SimpleNamespace(id=111))
+        upd_stranger = SimpleNamespace(effective_user=SimpleNamespace(id=999))
+        check("is_owner is admin-only",
+              bot.is_owner(upd_owner) and not bot.is_owner(upd_user))
+        check("is_allowed covers panel users",
+              bot.is_allowed(upd_user) and not bot.is_allowed(upd_stranger))
+        check("guest_allowed follows allowed_ids",
+              bot.guest_allowed(111) and not bot.guest_allowed(999))
+        check("guest_allowed(None) is False", bot.guest_allowed(None) is False)
+
+        bot.ENV_EXTRA_IDS = {222}
+        check("env ids allowed", 222 in bot.allowed_ids())
+        check("env id is not owner", not bot.is_owner(
+            SimpleNamespace(effective_user=SimpleNamespace(id=222))))
+        bot.ENV_EXTRA_IDS = set()
+
+        check("remove user", bot.remove_extra_user(111))
+        check("removed from allowed", 111 not in bot.allowed_ids())
+        check("admin never removable", not bot.remove_extra_user(OWNER))
+        check("unknown never removable", not bot.remove_extra_user(12345))
+
+        bot.EXTRA_USERS.clear()
+        bot.EXTRA_USERS[333] = ""
+        check("empty name tolerated", 333 in bot.allowed_ids())
+        with open(bot.USERS_FILE, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        check("corrupt users.json yields empty dict", bot._load_extra_users() == {})
+    finally:
+        bot.USERS_FILE = orig_file
+        bot.EXTRA_USERS.clear()
+        bot.EXTRA_USERS.update(orig_extra)
+        bot.ENV_EXTRA_IDS = orig_env
+
+
+def mk_cmd(uid, text="/panel", args=None, reply_to=None):
+    """Build (update, ctx, message) for a command handler test."""
+    msg = SimpleNamespace(text=text, reply_to_message=reply_to, replies=[])
+
+    async def reply_text(t, **kw):
+        msg.replies.append(t)
+        return SimpleNamespace(text=t)
+
+    msg.reply_text = reply_text
+    upd = SimpleNamespace(
+        effective_user=SimpleNamespace(id=uid, full_name="N", username="u"),
+        effective_message=msg,
+        message=msg,
+    )
+    return upd, SimpleNamespace(args=args or []), msg
+
+
+def mk_cb(uid, data):
+    """Build (update, answered, message) for a callback handler test."""
+    state = {"text": None}
+    msg = SimpleNamespace(replies=[])
+
+    async def answer(text=None, show_alert=False, **kw):
+        state["text"] = text
+
+    async def reply_text(t, **kw):
+        msg.replies.append(t)
+
+    async def edit_text(t, **kw):
+        msg.replies.append(t)
+
+    msg.reply_text = reply_text
+    msg.edit_text = edit_text
+    q = SimpleNamespace(data=data, from_user=SimpleNamespace(id=uid),
+                       message=msg, answer=answer)
+    upd = SimpleNamespace(callback_query=q,
+                          effective_user=SimpleNamespace(id=uid),
+                          effective_message=msg,
+                          message=msg)
+    return upd, state, msg
+
+
+def test_panel():
+    orig_file, orig_extra, orig_env = bot.USERS_FILE, dict(bot.EXTRA_USERS), set(bot.ENV_EXTRA_IDS)
+    orig_await = dict(bot.AWAIT_ADD)
+    bot.USERS_FILE = os.path.join(tempfile.mkdtemp(prefix="xd-panel-"), "users.json")
+    bot.EXTRA_USERS.clear()
+    bot.ENV_EXTRA_IDS = set()
+    bot.AWAIT_ADD.clear()
+    try:
+        # --- /whoami is open to everyone -----------------------------------
+        upd, ctx, msg = mk_cmd(999, "/whoami")
+        run(bot.cmd_whoami(upd, ctx))
+        check("whoami shows the id", "999" in msg.replies[-1])
+        check("whoami flags missing access", "دسترسی نداری" in msg.replies[-1])
+
+        upd, ctx, msg = mk_cmd(OWNER, "/whoami")
+        run(bot.cmd_whoami(upd, ctx))
+        check("whoami admin role", "مدیر اصلی" in msg.replies[-1])
+
+        # --- /panel is admin-only ------------------------------------------
+        upd, ctx, msg = mk_cmd(999, "/panel")
+        run(bot.cmd_panel(upd, ctx))
+        check("panel denied for stranger", "🔒" in msg.replies[-1])
+
+        upd, ctx, msg = mk_cmd(OWNER, "/panel")
+        run(bot.cmd_panel(upd, ctx))
+        check("panel opens for admin", "پنل مدیریت" in msg.replies[-1])
+
+        # --- /add with an id argument --------------------------------------
+        upd, ctx, msg = mk_cmd(OWNER, "/add", args=["123456", "Sam"])
+        run(bot.cmd_add(upd, ctx))
+        check("add grants access", 123456 in bot.allowed_ids())
+        check("add stores the name", bot.EXTRA_USERS.get(123456) == "Sam")
+        check("add confirmed", any("✅" in r for r in msg.replies))
+        check("users.json written by /add", os.path.isfile(bot.USERS_FILE))
+
+        upd, ctx, msg = mk_cmd(OWNER, "/add", args=["123456"])
+        run(bot.cmd_add(upd, ctx))
+        check("duplicate add rejected", any("از قبل" in r for r in msg.replies))
+
+        upd, ctx, msg = mk_cmd(OWNER, "/add", args=["not-a-number"])
+        run(bot.cmd_add(upd, ctx))
+        check("bad id reported", any("نامعتبر" in r for r in msg.replies))
+
+        # --- /add without args waits for a typed id ------------------------
+        upd, ctx, msg = mk_cmd(OWNER, "/add")
+        run(bot.cmd_add(upd, ctx))
+        check("add awaits an id", bot.AWAIT_ADD.get(OWNER) == "add")
+        check("await prompt shown", any("شناسه" in r for r in msg.replies))
+
+        waiting = mk_plain(OWNER, "654321")
+        check("await filter matches while waiting",
+              bot.AwaitPanelInput().check_update(waiting) is True)
+        check("await filter ignores other users",
+              bot.AwaitPanelInput().check_update(mk_plain(888, "654321")) is not True)
+        check("await filter ignores commands",
+              bot.AwaitPanelInput().check_update(mk_plain(OWNER, "/cancel")) is not True)
+        check("await filter ignores guest mentions",
+              bot.AwaitPanelInput().check_update(
+                  mk_plain(OWNER, "654321", guest=True)) is not True)
+
+        bad = mk_await(OWNER, "hello")
+        run(bot.on_await_input(bad, SimpleNamespace(bot=None)))
+        check("non-id input keeps waiting", bot.AWAIT_ADD.get(OWNER) == "add")
+        check("non-id input prompts again",
+              any("❌" in r for r in bad.message.replies))
+
+        run(bot.on_await_input(mk_await(OWNER, "654321"), SimpleNamespace(bot=None)))
+        check("await input adds the user", 654321 in bot.allowed_ids())
+        check("await state cleared", OWNER not in bot.AWAIT_ADD)
+
+        # --- a pasted link cancels the await and falls through -------------
+        upd, ctx, msg = mk_cmd(OWNER, "/add")
+        run(bot.cmd_add(upd, ctx))
+        check("await re-armed", bot.AWAIT_ADD.get(OWNER) == "add")
+        link_upd = mk_await(OWNER, "https://example.com/v")
+        run(bot.on_await_input(link_upd, SimpleNamespace(bot=None)))
+        check("link cancels await", OWNER not in bot.AWAIT_ADD)
+        check("link cancel announced",
+              any("لغو" in r for r in link_upd.message.replies))
+
+        # --- /del -----------------------------------------------------------
+        upd, ctx, msg = mk_cmd(OWNER, "/del", args=["123456"])
+        run(bot.cmd_del(upd, ctx))
+        check("del revokes access", 123456 not in bot.allowed_ids())
+        check("del confirmed", any("✅" in r for r in msg.replies))
+
+        upd, ctx, msg = mk_cmd(OWNER, "/del", args=[str(OWNER)])
+        run(bot.cmd_del(upd, ctx))
+        check("admin never removable via /del",
+              any("مدیر اصلی" in r for r in msg.replies))
+
+        # --- strangers cannot manage users ---------------------------------
+        upd, ctx, msg = mk_cmd(999, "/add", args=["1"])
+        run(bot.cmd_add(upd, ctx))
+        check("stranger cannot /add",
+              any("🔒" in r for r in msg.replies) and 1 not in bot.allowed_ids())
+        upd, ctx, msg = mk_cmd(999, "/del", args=["1"])
+        run(bot.cmd_del(upd, ctx))
+        check("stranger cannot /del", any("🔒" in r for r in msg.replies))
+        upd, ctx, msg = mk_cmd(999, "/users")
+        run(bot.cmd_users(upd, ctx))
+        check("stranger cannot /users", any("🔒" in r for r in msg.replies))
+
+        # --- /cancel --------------------------------------------------------
+        upd, ctx, msg = mk_cmd(OWNER, "/add")
+        run(bot.cmd_add(upd, ctx))
+        upd, ctx, msg = mk_cmd(OWNER, "/cancel")
+        run(bot.cmd_cancel(upd, ctx))
+        check("cancel clears await", OWNER not in bot.AWAIT_ADD)
+        check("cancel confirms", any("لغو" in r for r in msg.replies))
+
+        # --- /add by replying to the user's message ------------------------
+        rep = SimpleNamespace(from_user=SimpleNamespace(
+            id=777001, is_bot=False, full_name="Rey"))
+        upd, ctx, msg = mk_cmd(OWNER, "/add", reply_to=rep)
+        run(bot.cmd_add(upd, ctx))
+        check("reply-to adds the sender", 777001 in bot.allowed_ids())
+        check("reply-to stores the name", bot.EXTRA_USERS.get(777001) == "Rey")
+
+        # --- panel callbacks ------------------------------------------------
+        upd, state, msg = mk_cb(OWNER, "adm:add")
+        run(bot.on_panel_cb(upd, SimpleNamespace(bot=None)))
+        check("callback arms add", bot.AWAIT_ADD.get(OWNER) == "add")
+        bot.AWAIT_ADD.clear()
+
+        upd, state, msg = mk_cb(999, "adm:add")
+        run(bot.on_panel_cb(upd, SimpleNamespace(bot=None)))
+        check("callback is admin-only",
+              state["text"] is not None and "🔒" in state["text"])
+
+        upd, state, msg = mk_cb(OWNER, "adm:users")
+        run(bot.on_panel_cb(upd, SimpleNamespace(bot=None)))
+        check("callback lists users", any("پنل" in r for r in msg.replies))
+
+        upd, state, msg = mk_cb(OWNER, "adm:status")
+        run(bot.on_panel_cb(upd, SimpleNamespace(bot=None)))
+        check("callback shows status", any("وضعیت" in r for r in msg.replies))
+
+        upd, state, msg = mk_cb(OWNER, "adm:refresh")
+        run(bot.on_panel_cb(upd, SimpleNamespace(bot=None)))
+        check("callback refreshes users.json", "✅" in (state["text"] or ""))
+
+        upd, state, msg = mk_cb(OWNER, "adm:del:111")
+        run(bot.on_panel_cb(upd, SimpleNamespace(bot=None)))
+        check("callback deletes by id", any("✅" in r for r in msg.replies)
+              or any("نیست" in r for r in msg.replies))
+
+        upd, state, msg = mk_cb(OWNER, "adm:del")
+        run(bot.on_panel_cb(upd, SimpleNamespace(bot=None)))
+        check("callback del without id awaits", bot.AWAIT_ADD.get(OWNER) == "del")
+        bot.AWAIT_ADD.clear()
+
+        # --- status / panel text --------------------------------------------
+        bot.EXTRA_USERS[111] = "Ali"
+        bot.ENV_EXTRA_IDS = {555}
+        text = bot.panel_text()
+        check("panel_text lists users", "111" in text and "Ali" in text)
+        check("panel_text lists env ids", "555" in text)
+        st = bot.status_text()
+        check("status_text counts users", "کاربران مجاز" in st)
+        check("status_text counts env ids", "کاربران env: 1" in st)
+        bot.ENV_EXTRA_IDS = set()
+    finally:
+        bot.USERS_FILE = orig_file
+        bot.EXTRA_USERS.clear()
+        bot.EXTRA_USERS.update(orig_extra)
+        bot.ENV_EXTRA_IDS = orig_env
+        bot.AWAIT_ADD.clear()
+        bot.AWAIT_ADD.update(orig_await)
+
+
+def test_app_wiring():
+    app = bot.Application.builder().token("123456:ABCDEF").build()
+    if bot.GUEST_MODE:
+        app.add_handler(bot.MessageHandler(bot.GuestUpdateFilter(), bot.on_guest), group=-1)
+    groups = sorted(app.handlers)
+    check("guest handler in group -1", groups and groups[0] == -1)
+    check("guest handler registered", any(
+        isinstance(h, bot.MessageHandler) for h in app.handlers[-1]))
+
+
+def test_start_redeem():
+    bot.GUEST_TOKENS.clear()
+    captured = {}
+
+    async def fake_handle(update, ctx, text):
+        captured["text"] = text
+
+    class FakeMsg:
+        async def reply_text(self, text, **kw):
+            captured.setdefault("msgs", []).append(text)
+
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=OWNER),
+        message=FakeMsg(),
+        effective_chat=SimpleNamespace(id=OWNER),
+    )
+    token = bot.new_guest_token("https://e.com/z", "my note", OWNER)
+    orig = bot.handle_link
+    bot.handle_link = fake_handle
+    try:
+        run(bot.start(update, SimpleNamespace(args=[token])))
+    finally:
+        bot.handle_link = orig
+    check("start passes url to handle_link", captured.get("text", "").startswith("https://e.com/z"))
+    check("start keeps the note", "my note" in captured.get("text", ""))
+
+    captured.clear()
+    run(bot.start(update, SimpleNamespace(args=["g_expired"])))
+    check("expired token is reported", "منقضی" in " ".join(captured.get("msgs", [])))
+
+
+def test_start_gate_for_strangers():
+    """A user without access gets their numeric id so they can ask for it."""
+    captured = []
+
+    class FakeMsg:
+        async def reply_text(self, text, **kw):
+            captured.append(text)
+
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=424242),
+        message=FakeMsg(),
+        effective_chat=SimpleNamespace(id=424242),
+    )
+    run(bot.start(update, SimpleNamespace(args=[])))
+    check("stranger start blocked", bool(captured) and "🔒" in captured[0])
+    check("stranger start reveals the id", "424242" in captured[0])
+    check("stranger start points at the admin", "مدیر" in captured[0])
+
+
+for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
+           test_access_rules, test_cached_direct, test_cache_helper,
+           test_no_pv_delivery_helpers, test_guest_delivery,
+           test_multi_user, test_panel, test_app_wiring, test_start_redeem,
+           test_start_gate_for_strangers]:
+    print("\n--", fn.__name__)
+    fn()
+
+print("\nFAILURES:", FAILS if FAILS else "none")
+sys.exit(1 if FAILS else 0)
