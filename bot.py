@@ -77,9 +77,19 @@ TG_ALBUM_LIMIT = 10               # Telegram max items per media group
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 # Resolve yt-dlp binary: PATH first (dev shells), then known venv installs.
-YTDLP = shutil.which("yt-dlp") or "/usr/local/lib/hermes-agent/venv/bin/yt-dlp"
-if not os.path.isfile(YTDLP):
-    YTDLP = shutil.which("yt-dlp") or "yt-dlp"
+# NOTE: on the cPanel host PATH can be empty under cron, so we also probe
+# the venv locations explicitly instead of relying on shutil.which alone.
+_YTDLP_CANDIDATES = [
+    shutil.which("yt-dlp"),
+    os.path.expanduser("~/xd-venv/bin/yt-dlp"),
+    "/usr/local/lib/hermes-agent/venv/bin/yt-dlp",
+    "/opt/alt/python312/bin/yt-dlp",
+]
+YTDLP = "yt-dlp"
+for _c in _YTDLP_CANDIDATES:
+    if _c and os.path.isfile(_c):
+        YTDLP = _c
+        break
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
