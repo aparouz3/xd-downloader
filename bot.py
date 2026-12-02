@@ -127,8 +127,8 @@ QUICK_QUALITY = "1080p"
 # bot is NOT a member of (private chats included) and may post exactly ONE
 # reply there via answerGuestQuery. No history / member list access.
 GUEST_MODE = os.environ.get("XD_GUEST_MODE", "1") == "1"
-# Guest replies are allowed in private chats by default; groups are opt-in.
-GUEST_ALLOW_GROUPS = os.environ.get("XD_GUEST_ALLOW_GROUPS", "0") == "1"
+# Guest replies are allowed in private chats and groups alike.
+GUEST_ALLOW_GROUPS = os.environ.get("XD_GUEST_ALLOW_GROUPS", "1") == "1"
 # If the URL was downloaded before, re-send that file_id directly in the
 # guest chat; otherwise (or if Telegram rejects it) fall back to a deep link.
 GUEST_DIRECT = os.environ.get("XD_GUEST_DIRECT", "1") == "1"

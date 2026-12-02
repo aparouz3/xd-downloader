@@ -174,11 +174,14 @@ def test_access_rules():
     fake2 = FakeBot()
     ctx2 = SimpleNamespace(bot=fake2)
     run(bot._handle_guest(group, ctx2))
-    check("group ignored by default", not fake2.calls)
-    bot.GUEST_ALLOW_GROUPS = True
-    run(bot._handle_guest(group, ctx2))
+    check("group allowed by default", len(fake2.calls) == 1)
+    bot.GUEST_LAST.clear()
     bot.GUEST_ALLOW_GROUPS = False
-    check("group works when enabled", len(fake2.calls) == 1)
+    fake3 = FakeBot()
+    ctx3 = SimpleNamespace(bot=fake3)
+    run(bot._handle_guest(group, ctx3))
+    check("group ignored when disabled", not fake3.calls)
+    bot.GUEST_ALLOW_GROUPS = True
 
 
 def test_cached_direct():
