@@ -96,6 +96,10 @@ logging.basicConfig(
 )
 log = logging.getLogger("xd-bot")
 
+_COOKIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
+if not os.path.isfile(_COOKIES_FILE):
+    log.warning("cookies.txt not found next to bot.py — YouTube/Instagram may fail on this IP")
+
 URL_RE = re.compile(r"https?://\S+")
 X_URL_RE = re.compile(
     r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/]+/status/(\d+)", re.IGNORECASE
@@ -1732,6 +1736,9 @@ async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict) -> None
         log.info("guest reply upgraded in place (%s, by URL)", kind)
     except TelegramError as exc:
         log.info("guest inline upgrade failed: %s", exc)
+        await _guest_edit(
+            ctx, inline_message_id,
+            "❌ نمایش مستقیم اینجا کار نمی‌کنه — روی دکمهٔ «دریافت در پیوی» بزن تا دانلود بشه.")
 
 
 async def _guest_deliver(ctx, url: str, note: str,
