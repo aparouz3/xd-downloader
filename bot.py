@@ -18,6 +18,9 @@ Guest Mode (Bot API 10.0): when the bot is @mentioned in a chat it is not a
 member of (private chats included) it posts ONE reply there via
 answerGuestQuery — either the already-cached file or a deep link that carries
 the URL into the private chat, where the normal flow finishes the download.
+On top of that the reply is upgraded in place: the file is downloaded in the
+background, delivered into the guest's private chat and the inline reply is
+edited into the real video (editMessageMedia).
 
 Access control: only ALLOWED_USER_ID (the owner) can use it.
 """
@@ -33,6 +36,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 import urllib.parse
@@ -42,6 +46,7 @@ from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                     InputMediaDocument, KeyboardButton, ReplyKeyboardMarkup,
                     InlineQueryResultArticle, InputTextMessageContent,
                     InlineQueryResultCachedVideo, InlineQueryResultCachedAudio,
+                    InlineQueryResultCachedPhoto,
                     InlineQueryResultCachedDocument)
 from telegram.constants import ChatAction
 from telegram.error import TelegramError
@@ -118,6 +123,12 @@ GUEST_TOKEN_PREFIX = "g_"
 GUEST_TOKEN_TTL = int(os.environ.get("XD_GUEST_TOKEN_TTL", "3600"))
 GUEST_MAX_TOKENS = 500
 GUEST_COOLDOWN = 3.0            # seconds between two guest replies per user
+# Media delivery (Bot API 10.0): the ONE allowed guest reply is posted instantly
+# (article + button), then a background task downloads the file, drops it into
+# the guest's PRIVATE chat and upgrades the guest reply — an editable inline
+# message — into the real video/photo. Falls back to the deep-link button.
+GUEST_DELIVER = os.environ.get("XD_GUEST_DELIVER", "1") == "1"
+GUEST_QUALITY = os.environ.get("XD_GUEST_QUALITY", "1080p")
 
 
 def _parse_id_set(raw: str) -> set[int]:
@@ -135,6 +146,11 @@ GUEST_ALLOWED_IDS = (
 GUEST_TOKENS: dict[str, dict] = {}   # token -> {url, note, uid, ts}
 GUEST_LAST: dict[int, float] = {}    # user id -> last guest reply timestamp
 FILE_CACHE: dict[str, dict] = {}     # url -> {kind, file_id, caption}
+GUEST_INFLIGHT: set[str] = set()     # cache keys currently being delivered
+_GUEST_TASKS: set = set()            # background delivery tasks (keep refs)
+# run_ytdlp picks the NEWEST fresh file in DOWNLOAD_DIR, so two downloads at
+# once can swap results — serialise them (guest delivery + private-chat flow).
+DOWNLOAD_LOCK = threading.Lock()
 
 def mode_kb(chat_id):
     return ReplyKeyboardMarkup(
@@ -224,22 +240,23 @@ def run_ytdlp(url: str, quality: str, audio_only: bool) -> tuple[str | None, str
         cmd += ["-f", fmt, "--merge-output-format", "mp4"]
     cmd.append(url)
 
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    except subprocess.TimeoutExpired:
-        return None, "دانلود بیش از حد طول کشید (timeout)", ""
-    if r.returncode != 0:
-        err = (r.stderr or "").strip().splitlines()
-        return None, (err[-1][:300] if err else "خطای نامشخص yt-dlp"), ""
+    with DOWNLOAD_LOCK:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return None, "دانلود بیش از حد طول کشید (timeout)", ""
+        if r.returncode != 0:
+            err = (r.stderr or "").strip().splitlines()
+            return None, (err[-1][:300] if err else "خطای نامشخص yt-dlp"), ""
 
-    # newest file in download dir, touched within the last 15 min
-    fresh = [
-        f for f in glob.glob(os.path.join(DOWNLOAD_DIR, "*"))
-        if time.time() - os.path.getmtime(f) < 900
-    ]
-    if not fresh:
-        return None, None, ""
-    path = max(fresh, key=os.path.getmtime)
+        # newest file in download dir, touched within the last 15 min
+        fresh = [
+            f for f in glob.glob(os.path.join(DOWNLOAD_DIR, "*"))
+            if time.time() - os.path.getmtime(f) < 900
+        ]
+        if not fresh:
+            return None, None, ""
+        path = max(fresh, key=os.path.getmtime)
     return path, None, fetch_post_caption(url)
 
 
@@ -821,6 +838,12 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"📥 لینک از چت مهمان دریافت شد:\n{rec['url']}"
         )
+        # Auto-delivery may already be downloading this exact URL — a second
+        # run would only produce a duplicate file in the private chat.
+        if GUEST_DELIVER and cache_key(rec["url"]) in GUEST_INFLIGHT:
+            await update.message.reply_text(
+                "⏳ همین لینک داره دانلود می‌شه — چند لحظه دیگه فایل میاد.")
+            return
         await handle_link(update, ctx, f"{rec['url']}\n{rec['note']}")
         return
     await update.message.reply_text(
@@ -1135,6 +1158,8 @@ def remember_file(url: str, sent) -> None:
     kind = fid = None
     if getattr(sent, "video", None):
         kind, fid = "video", sent.video.file_id
+    elif getattr(sent, "photo", None):
+        kind, fid = "photo", sent.photo[-1].file_id
     elif getattr(sent, "audio", None):
         kind, fid = "audio", sent.audio.file_id
     elif getattr(sent, "document", None):
@@ -1159,6 +1184,9 @@ def cached_guest_result(url: str, result_id: str):
     if rec["kind"] == "video":
         return InlineQueryResultCachedVideo(
             id=result_id, video_file_id=rec["file_id"], title=title, caption=cap)
+    if rec["kind"] == "photo":
+        return InlineQueryResultCachedPhoto(
+            id=result_id, photo_file_id=rec["file_id"], caption=cap)
     if rec["kind"] == "audio":
         return InlineQueryResultCachedAudio(
             id=result_id, audio_file_id=rec["file_id"], caption=cap)
@@ -1189,6 +1217,218 @@ async def _guest_reply(ctx, msg, text: str):
             input_message_content=InputTextMessageContent(text),
         ),
     )
+
+
+# ── Guest media delivery (background) ──────────────────────────────────
+def _spawn(coro) -> None:
+    """Run a guest delivery in the background without blocking the handler."""
+    task = asyncio.create_task(coro)
+    _GUEST_TASKS.add(task)
+    task.add_done_callback(_GUEST_TASKS.discard)
+
+
+async def _guest_edit(ctx, inline_message_id: str | None, text: str) -> None:
+    """Best-effort edit of the guest reply — an inline message we can still
+    write to even though the bot is not a member of that chat."""
+    if not inline_message_id:
+        return
+    try:
+        await ctx.bot.edit_message_text(
+            text[:4000], inline_message_id=inline_message_id)
+    except TelegramError as exc:
+        log.info("guest reply edit skipped: %s", exc)
+
+
+def _msg_file_id(sent) -> tuple[str | None, str | None]:
+    """(file_id, kind) of the media carried by a sent message, if any."""
+    if sent is None:
+        return None, None
+    if getattr(sent, "video", None):
+        return sent.video.file_id, "video"
+    if getattr(sent, "photo", None):
+        return sent.photo[-1].file_id, "photo"
+    if getattr(sent, "audio", None):
+        return sent.audio.file_id, "audio"
+    if getattr(sent, "document", None):
+        return sent.document.file_id, "document"
+    return None, None
+
+
+def _guest_fetch(url: str, note: str) -> dict:
+    """Blocking download for the guest pipeline (runs in a worker thread).
+
+    Returns {"paths", "tmpdir", "kind" ("video"|"photo"|"text"), "caption",
+    "error"}. Mirrors the private-chat pipeline: X photos become an album, X
+    videos are height-capped, everything else goes through yt-dlp.
+    """
+    own = user_note(note)
+    xm = X_URL_RE.search(url or "")
+    if xm:
+        tid = xm.group(1)
+        photos, videos = x_media_urls(tid)
+        if photos:
+            paths, failed = download_x_photos(photos)
+            if not paths:
+                return {"error": "دانلود عکس‌ها شکست خورد (twimg در دسترس نیست)."}
+            cap = own or sanitize_caption(x_tweet_caption(tid))
+            selfrep = x_self_reply_continuation(tid)
+            if selfrep:
+                cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
+            return {"paths": paths, "tmpdir": os.path.dirname(paths[0]),
+                    "kind": "photo", "caption": _link_safe_truncate(cap),
+                    "failed": failed}
+        if videos:
+            path, err = download_x_video(tid, 1080)
+            if err or not path:
+                return {"error": err or "دانلود ویدیو شکست خورد."}
+            cap = own or sanitize_caption(x_tweet_caption(tid))
+            selfrep = x_self_reply_continuation(tid)
+            if selfrep:
+                cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
+            return {"paths": [path], "tmpdir": None, "kind": "video",
+                    "caption": _link_safe_truncate(cap)}
+        # text-only post: the "media" is the post text itself
+        thread = x_thread_texts(tid)
+        body = ("\n\n".join(thread) if thread
+                else (own or sanitize_caption(x_tweet_caption(tid))))
+        if not body:
+            return {"error": "این پست ویدیو یا عکسی نداره (خصوصی/حذف‌شده یا API در دسترس نیست)."}
+        return {"paths": [], "tmpdir": None, "kind": "text",
+                "caption": _link_safe_truncate(body, 4000)}
+
+    path, err, post_caption = run_ytdlp(url, GUEST_QUALITY, False)
+    if err:
+        return {"error": err}
+    if not path or not os.path.isfile(path):
+        return {"error": "دانلود انجام نشد (لینک نامعتبر یا مسدود)."}
+    cap = own or post_caption or os.path.splitext(os.path.basename(path))[0][:60]
+    return {"paths": [path], "tmpdir": None, "kind": "video",
+            "caption": _link_safe_truncate(cap)}
+
+
+async def _guest_send_pv(ctx, chat_id: int, work: dict) -> list | None:
+    """Upload the downloaded media into a private chat. Returns [Message]."""
+    kind, cap, paths = work["kind"], work["caption"], work["paths"]
+    if kind == "photo":
+        handles = [open(p, "rb") for p in paths[:TG_ALBUM_LIMIT]]
+        media = [InputMediaPhoto(media=h, caption=(cap if i == 0 else None))
+                 for i, h in enumerate(handles)]
+        try:
+            return list(await ctx.bot.send_media_group(chat_id, media))
+        finally:
+            for h in handles:
+                h.close()
+    size = os.path.getsize(paths[0])
+    with open(paths[0], "rb") as fh:
+        if size > TG_FILE_LIMIT:
+            return [await ctx.bot.send_document(chat_id, document=fh, caption=cap)]
+        return [await ctx.bot.send_video(chat_id, video=fh, caption=cap,
+                                         supports_streaming=True)]
+
+
+async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
+                         sent: list | None) -> None:
+    """Turn the placeholder guest reply into the real file.
+
+    The guest reply is an inline message, so editMessageMedia works without
+    being a member of that chat. Without a file_id (guest never started the
+    bot and nothing was uploaded) the deep-link button simply stays put.
+    """
+    if not inline_message_id:
+        return
+    fid, kind = _msg_file_id(sent[0] if sent else None)
+    if not fid:
+        log.info("guest inline kept as link (no file_id for %s)", work.get("kind"))
+        return
+    cap = work["caption"]
+    if kind == "photo":
+        media = InputMediaPhoto(media=fid, caption=cap)
+    else:
+        media = InputMediaVideo(media=fid, caption=cap, supports_streaming=True)
+    try:
+        await ctx.bot.edit_message_media(
+            media, inline_message_id=inline_message_id)
+    except TelegramError as exc:
+        log.info("guest inline upgrade failed: %s", exc)
+        return
+    # The file is right here now — drop the deep-link button.
+    try:
+        await ctx.bot.edit_message_reply_markup(
+            inline_message_id=inline_message_id,
+            reply_markup=InlineKeyboardMarkup([]))
+    except TelegramError:
+        pass
+
+
+async def _guest_deliver(ctx, url: str, note: str, guest_uid: int,
+                         inline_message_id: str | None):
+    """Background delivery: download → guest's private chat → upgrade reply."""
+    key = cache_key(url)
+    GUEST_INFLIGHT.add(key)
+    work = None
+    tmpdir = None
+    try:
+        await _guest_edit(ctx, inline_message_id,
+                          "⏳ در حال دانلود و تحویل به پیوی شما…")
+        work = await asyncio.to_thread(_guest_fetch, url, note)
+        tmpdir = work.get("tmpdir")
+        if work.get("error"):
+            await _guest_edit(ctx, inline_message_id, f"❌ {work['error']}")
+            return
+
+        if work["kind"] != "text" and work["paths"]:
+            size = os.path.getsize(work["paths"][0])
+            if size > DOC_LIMIT:
+                await _guest_edit(
+                    ctx, inline_message_id,
+                    f"❌ فایل {size // (1024 * 1024)}MB است — بزرگ‌تر از سقف "
+                    "۵۰MB تلگرام.\nروی دکمه بزن تا با کیفیت پایین‌تر بیاد.")
+                return
+
+        if work["kind"] == "text":
+            # Text-only post: the guest's PV gets it, the reply shows it too.
+            try:
+                await ctx.bot.send_message(guest_uid, work["caption"])
+            except TelegramError as exc:
+                log.info("guest pv text delivery failed: %s", exc)
+            await _guest_edit(ctx, inline_message_id, work["caption"])
+            return
+
+        sent = None
+        # 1) the guest's own private chat — the requested delivery place
+        try:
+            sent = await _guest_send_pv(ctx, guest_uid, work)
+            log.info("guest delivered %s -> pv %s", url, guest_uid)
+        except TelegramError as exc:
+            log.info("guest pv delivery to %s failed: %s", guest_uid, exc)
+        # 2) the guest may never have started the bot: stage the upload through
+        #    the owner's chat so the file_id can still upgrade the reply.
+        if not sent and guest_uid != ALLOWED_USER_ID:
+            try:
+                sent = await _guest_send_pv(ctx, ALLOWED_USER_ID, work)
+                log.info("guest delivered %s -> owner pv (fallback)", url)
+            except TelegramError as exc:
+                log.info("guest fallback to owner failed: %s", exc)
+
+        if sent:
+            remember_file(url, sent[0])
+        await _guest_upgrade(ctx, inline_message_id, work, sent)
+    except Exception:
+        log.exception("guest delivery failed for %s", url)
+        await _guest_edit(
+            ctx, inline_message_id,
+            "❌ دانلود ناموفق بود — روی دکمه بزن تا توی پیوی امتحان کنی.")
+    finally:
+        if work:
+            for p in work.get("paths") or []:
+                try:
+                    if p and os.path.isfile(p):
+                        os.remove(p)
+                except OSError:
+                    pass
+        if tmpdir:
+            cleanup_dir(tmpdir)
+        GUEST_INFLIGHT.discard(key)
 
 
 async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1238,11 +1478,18 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     note = user_note(re.sub(rf"@{re.escape(username)}\b", "", raw))
     token = new_guest_token(url, note, user.id)
     link = f"https://t.me/{username}?start={token}"
-    text = (
-        "🎬 لینک دریافت شد.\n"
-        "برای تحویل فایل روی دکمه‌ی زیر بزن — دانلود توی پیوی ربات انجام می‌شه."
-    )
-    await ctx.bot.answer_guest_query(
+    if GUEST_DELIVER:
+        text = (
+            "🎬 لینک دریافت شد — ⏳ دارم دانلود می‌کنم.\n"
+            "فایل به‌زودی همین‌جا و توی پیویت تحویل داده می‌شه؛ "
+            "اگه دیر شد، روی دکمه بزن."
+        )
+    else:
+        text = (
+            "🎬 لینک دریافت شد.\n"
+            "برای تحویل فایل روی دکمه‌ی زیر بزن — دانلود توی پیوی ربات انجام می‌شه."
+        )
+    sent = await ctx.bot.answer_guest_query(
         msg.guest_query_id,
         InlineQueryResultArticle(
             id=result_id,
@@ -1254,6 +1501,17 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ),
     )
     log.info("guest reply: deep link %s -> chat %s", url, msg.chat.id)
+
+    # Exactly ONE answerGuestQuery per mention — everything after this point
+    # happens in the background: download, deliver into the guest's private
+    # chat, then upgrade this very reply into the real media.
+    if not GUEST_DELIVER:
+        return
+    if cache_key(url) in GUEST_INFLIGHT:
+        log.info("guest delivery already in flight for %s", url)
+        return
+    _spawn(_guest_deliver(ctx, url, note, user.id,
+                          getattr(sent, "inline_message_id", None)))
 
 
 async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
