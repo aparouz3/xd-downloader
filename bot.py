@@ -18,10 +18,12 @@ Guest Mode (Bot API 10.0): when the bot is @mentioned in a chat it is not a
 member of (private chats included) it posts ONE reply there via
 answerGuestQuery — either the already-cached media or a deep link that carries
 the URL into the private chat, where the normal flow finishes the download.
-On top of that the reply is upgraded in place: a PUBLIC stream URL is resolved
-in the background (no local download, no upload) and the inline reply is
-edited into the real video/photo (editMessageMedia). Guest content is NEVER
-sent to any private chat — not the admin's, not the guest's.
+On top of that the reply is upgraded in place: media that Telegram can fetch
+directly (e.g. X photos) is set by URL; anything IP-locked (YouTube) is
+downloaded in the background and briefly published under the account's
+public web root so Telegram can fetch it, then the inline reply is edited
+into the real video/photo (editMessageMedia). Guest content is NEVER sent
+to any private chat — not the admin's, not the guest's.
 
 Access control: the admin (ALLOWED_USER_ID) plus every user added from the
 /admin panel (persisted in users.json next to this file).
@@ -148,6 +150,18 @@ GUEST_COOLDOWN = 3.0            # seconds between two guest replies per user
 # message — into the real video/photo. Falls back to the deep-link button.
 GUEST_DELIVER = os.environ.get("XD_GUEST_DELIVER", "1") == "1"
 GUEST_QUALITY = os.environ.get("XD_GUEST_QUALITY", "1080p")
+# Public media bridge for guest replies. Telegram cannot fetch
+# YouTube's IP-locked stream URLs, and a guest reply may not upload a
+# new file. So the downloaded file is briefly published under the
+# account's public web root; Telegram fetches it over plain HTTP and
+# the file is deleted a few minutes later. Nothing goes to a chat.
+PUBLIC_MEDIA_DIR = os.environ.get(
+    "XD_PUBLIC_MEDIA_DIR",
+    os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "..", "public_html", "xdmedia")))
+PUBLIC_BASE = os.environ.get(
+    "XD_PUBLIC_BASE", "http://85.158.145.140/~vckubnvs").rstrip("/")
+PUBLIC_URL_TTL = int(os.environ.get("XD_PUBLIC_URL_TTL", "600"))
 
 
 def _parse_id_set(raw: str) -> set[int]:
@@ -1707,32 +1721,80 @@ def _guest_fetch(url: str, note: str) -> dict:
             "duration": 0, "caption": _link_safe_truncate(own)}
 
 
+def _url_is_ip_locked(url: str) -> bool:
+    """True for YouTube's signed googlevideo URLs (bound to the host's IP)."""
+    try:
+        host = urllib.parse.urlsplit(url or "").hostname or ""
+    except Exception:
+        return False
+    return host.endswith("googlevideo.com")
+
+
+def publish_public_file(path: str) -> tuple[str | None, str | None]:
+    """Copy a downloaded file under the public web root; return (url, name)."""
+    try:
+        os.makedirs(PUBLIC_MEDIA_DIR, exist_ok=True)
+        ext = (os.path.splitext(path)[1] or ".mp4").lower()
+        name = secrets.token_hex(16) + ext
+        dest = os.path.join(PUBLIC_MEDIA_DIR, name)
+        shutil.copyfile(path, dest)
+        try:
+            os.chmod(dest, 0o644)
+        except Exception:
+            pass
+        return f"{PUBLIC_BASE}/xdmedia/{name}", name
+    except Exception:
+        log.exception("public publish failed")
+        return None, None
+
+
+def schedule_public_cleanup(name: str | None, delay: int | None = None) -> None:
+    """Delete a published file after `delay` seconds (daemon thread)."""
+    if not name:
+        return
+    dest = os.path.join(PUBLIC_MEDIA_DIR, name)
+    wait = PUBLIC_URL_TTL if delay is None else delay
+
+    def _rm():
+        time.sleep(wait)
+        try:
+            os.remove(dest)
+        except Exception:
+            pass
+
+    threading.Thread(target=_rm, daemon=True).start()
+
+
 async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
                          reply_markup=None) -> None:
     """Turn the placeholder guest reply into the real media.
 
-    First tries editMessageMedia with the public stream URL (fast path).
-    YouTube direct stream URLs are IP-locked to the host — Telegram's
-    servers fetch from Telegram IPs, so YouTube blocks them:
-    "400 Failed to get http url content". On failure we fall back to
-    downloading to disk (same path as PV downloads), uploading to
-    SHARE_CHANNEL to get a server-side file_id, and editing the inline
-    message with that file_id — Telegram does not fetch file_ids, so no
-    IP-lock problem.
+    Media whose public URL Telegram can fetch (e.g. X photos) is set directly
+    with editMessageMedia. YouTube's signed googlevideo URLs are IP-locked to
+    this host, so Telegram's servers can never fetch them — those go straight
+    to the public-URL bridge (download, publish, edit by URL).
     """
     if not inline_message_id:
         return
     kind = work.get("kind")
     cap = work.get("caption") or None
+    url = work.get("url", "")
+
+    # IP-locked stream (YouTube): skip the doomed URL attempt and go straight
+    # to download + public bridge.
+    if _url_is_ip_locked(url):
+        await _guest_disk_deliver(ctx, inline_message_id, work, reply_markup)
+        return
+
     if kind == "video":
         media = InputMediaVideo(
-            media=work["url"], caption=cap,
+            media=url, caption=cap,
             width=work.get("width") or None,
             height=work.get("height") or None,
             duration=work.get("duration") or None,
             supports_streaming=True)
     elif kind == "photo":
-        media = InputMediaPhoto(media=work["url"], caption=cap)
+        media = InputMediaPhoto(media=url, caption=cap)
     else:
         return
     try:
@@ -1740,27 +1802,27 @@ async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
             media, inline_message_id=inline_message_id)
         log.info("guest reply upgraded in place (%s, by URL)", kind)
     except TelegramError as exc:
-        log.info("guest inline URL upgrade failed: %s — trying channel upload", exc)
+        log.info("guest inline URL upgrade failed: %s — trying public bridge", exc)
         await _guest_disk_deliver(ctx, inline_message_id, work, reply_markup)
 
 
 async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                               reply_markup=None) -> None:
-    """Download to disk, upload to SHARE_CHANNEL for file_id, edit inline.
+    """Download to disk, publish under the public web root, edit inline.
 
-    Mirrors the PV flow: yt-dlp downloads to DOWNLOAD_DIR, the bot uploads
-    the local file to the channel to obtain a file_id, then the inline
-    reply is edited with edit_message_media(file_id). Telegram does not
-    fetch file_ids, so no IP-lock problem. Nothing is ever sent to a
-    private chat — only the channel (which the bot administers) and the
-    editable inline guest reply.
+    Mirrors the PV download (yt-dlp to DOWNLOAD_DIR) but never uploads to a
+    chat: the file is copied into public_html/xdmedia with a random name and
+    the inline guest reply is edited to that public URL. Telegram fetches it
+    from this host (not IP-locked), so the video/photo plays right in the
+    guest chat. The published file is deleted after PUBLIC_URL_TTL seconds.
     """
     if not inline_message_id:
         return
     kind = work.get("kind")
     cap = work.get("caption") or None
     source = work.get("source_url") or work.get("url", "")
-    url = work.get("url", "")
+    path = None
+    pub_name = None
 
     try:
         # Download to disk (same path as PV downloads).
@@ -1776,56 +1838,53 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
             await _guest_edit(ctx, inline_message_id,
                 f"❌ فایل {size // (1024*1024)}MB است — بزرگ‌تر از سقف ۵۰MB تلگرام.",
                 reply_markup=reply_markup)
+            return
+
+        # Publish under the public web root so Telegram can fetch a URL that
+        # is NOT IP-locked to this host.
+        pub_url, pub_name = await asyncio.to_thread(publish_public_file, path)
+        if not pub_url:
+            await _guest_edit(ctx, inline_message_id,
+                "❌ نتونستم فایل رو برای نمایش آماده کنم — روی دکمهٔ «دریافت در پیوی» بزن.",
+                reply_markup=reply_markup)
+            return
+
+        if kind == "video":
+            media = InputMediaVideo(
+                media=pub_url, caption=cap,
+                width=work.get("width") or None,
+                height=work.get("height") or None,
+                duration=work.get("duration") or None,
+                supports_streaming=True)
+        elif kind == "photo":
+            media = InputMediaPhoto(media=pub_url, caption=cap)
+        elif kind == "audio":
+            media = InputMediaAudio(media=pub_url, caption=cap)
+        else:
+            media = InputMediaDocument(media=pub_url, caption=cap)
+
+        await ctx.bot.edit_message_media(
+            media, inline_message_id=inline_message_id)
+        log.info("guest reply upgraded via public URL (%s)", kind)
+
+    except TelegramError as exc:
+        log.info("guest public delivery failed: %s", exc)
+        await _guest_edit(ctx, inline_message_id,
+            "❌ نمایش مستقیم اینجا نشد — روی دکمهٔ «دریافت در پیوی» بزن تا دانلود بشه.",
+            reply_markup=reply_markup)
+    except Exception:
+        log.exception("guest disk delivery failed for %s", source)
+        await _guest_edit(ctx, inline_message_id,
+            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی.",
+            reply_markup=reply_markup)
+    finally:
+        if path and os.path.isfile(path):
             try:
                 os.remove(path)
             except Exception:
                 pass
-            return
-
-        # Upload to channel to get a server-side file_id. Telegram does not
-        # fetch file_ids, so no IP-lock problem.
-        with open(path, "rb") as fh:
-            if kind == "video":
-                sent = await ctx.bot.send_video(
-                    SHARE_CHANNEL, video=fh, caption=cap, supports_streaming=True)
-                media = InputMediaVideo(
-                    media=sent.video.file_id, caption=cap,
-                    width=work.get("width") or None,
-                    height=work.get("height") or None,
-                    duration=work.get("duration") or None,
-                    supports_streaming=True)
-            elif kind == "photo":
-                sent = await ctx.bot.send_photo(
-                    SHARE_CHANNEL, photo=fh, caption=cap)
-                media = InputMediaPhoto(media=sent.photo[-1].file_id, caption=cap)
-            elif kind == "audio":
-                sent = await ctx.bot.send_audio(
-                    SHARE_CHANNEL, audio=fh, caption=cap)
-                media = InputMediaAudio(media=sent.audio.file_id, caption=cap)
-            else:
-                sent = await ctx.bot.send_document(
-                    SHARE_CHANNEL, document=fh, caption=cap)
-                media = InputMediaDocument(media=sent.document.file_id, caption=cap)
-
-        await ctx.bot.edit_message_media(
-            media, inline_message_id=inline_message_id)
-        log.info("guest reply upgraded via channel file_id (%s)", kind)
-
-        try:
-            os.remove(path)
-        except Exception:
-            pass
-
-    except TelegramError as exc:
-        log.info("guest channel upload failed: %s", exc)
-        await _guest_edit(ctx, inline_message_id,
-            "❌ نمایش مستقیم اینجا کار نمی‌کنه — روی دکمهٔ «دریافت در پیوی» بزن تا دانلود بشه.",
-            reply_markup=reply_markup)
-    except Exception:
-        log.exception("guest disk delivery failed for %s", url)
-        await _guest_edit(ctx, inline_message_id,
-            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی.",
-            reply_markup=reply_markup)
+        if pub_name:
+            schedule_public_cleanup(pub_name)
 
 
 
@@ -1843,7 +1902,7 @@ async def _guest_deliver(ctx, url: str, note: str,
     GUEST_INFLIGHT.add(key)
     try:
         await _guest_edit(ctx, inline_message_id,
-                          "⏳ دارم لینک مستقیم رو آماده می‌کنم…",
+                          "⏳ دارم آماده‌اش می‌کنم…",
                           reply_markup=reply_markup)
         work = await asyncio.to_thread(_guest_fetch, url, note)
         if work.get("error"):
