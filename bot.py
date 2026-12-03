@@ -93,6 +93,18 @@ for _c in _YTDLP_CANDIDATES:
         YTDLP = _c
         break
 
+# ffmpeg is used to mux separate DASH audio tracks (Instagram carousel videos).
+_FFMPEG_CANDIDATES = [
+    shutil.which("ffmpeg"),
+    os.path.expanduser("~/xd-bin/ffmpeg"),
+    "/home/vckubnvs/xd-bin/ffmpeg",
+]
+FFMPEG = "ffmpeg"
+for _c in _FFMPEG_CANDIDATES:
+    if _c and os.path.isfile(_c):
+        FFMPEG = _c
+        break
+
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
 )
@@ -743,6 +755,14 @@ IG_USER_RE = re.compile(
 )
 IG_STORY_RE = re.compile(r"instagram\.com/stories/", re.IGNORECASE)
 IG_P_RE = re.compile(r"instagram\.com/(p|reel|tv)/", re.IGNORECASE)
+# /p/ can be a single photo, a video, or a carousel (slide post). Reels and
+# IGTV are single videos and keep the normal quality-picker flow.
+IG_POST_RE = re.compile(
+    r"https?://(?:www\.)?instagram\.com/p/([A-Za-z0-9_-]+)", re.IGNORECASE)
+# YouTube community "post" (multi-image / text / poll), e.g.
+# https://www.youtube.com/post/Ugkx...
+YT_POST_RE = re.compile(
+    r"https?://(?:www\.|m\.)?youtube\.com/post/([A-Za-z0-9_-]+)", re.IGNORECASE)
 
 
 def _http_get(url: str, headers: dict | None = None, timeout: int = 25) -> bytes:
@@ -907,6 +927,260 @@ def download_ig_profile_pic(username: str) -> tuple[str | None, str | None]:
         return None, f"خطا: {str(e)[:150]}"
 
 
+# ── Instagram carousel + YouTube community post (photos / albums) ────────
+def _json_find_all(node, key: str) -> list:
+    """Recursively collect every value stored under [key]."""
+    out = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == key:
+                out.append(v)
+            out.extend(_json_find_all(v, key))
+    elif isinstance(node, list):
+        for x in node:
+            out.extend(_json_find_all(x, key))
+    return out
+
+
+def _json_find_one(node, key: str):
+    """Recursively return the first value stored under [key] (or None)."""
+    if isinstance(node, dict):
+        if key in node:
+            return node[key]
+        for v in node.values():
+            found = _json_find_one(v, key)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for x in node:
+            found = _json_find_one(x, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _ytdlp_json(url: str) -> dict | None:
+    """Run `yt-dlp -J` (metadata only) and return the parsed dict.
+
+    --ignore-no-formats-error keeps image-only slides in the playlist instead
+    of dropping them, so carousels expose every slide.
+    """
+    cmd = [YTDLP, "--no-warnings", "--socket-timeout", "30",
+           "--ignore-no-formats-error", "-J", url]
+    cookies_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "cookies.txt")
+    if os.path.isfile(cookies_file):
+        cmd = cmd[:2] + ["--cookies", cookies_file] + cmd[2:]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if not r.stdout.strip():
+            return None
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception as e:
+        log.warning("yt-dlp -J failed for %s: %s", url, e)
+        return None
+
+
+def fetch_ig_items(url: str) -> tuple[list[dict], str, str]:
+    """Return (items, caption, author) for an Instagram photo/carousel post.
+
+    Each item is {"type": "photo"|"video", "url": ..., "headers": {...}}.
+    Video slides expose a direct CDN `url`; image slides expose the full
+    image as `thumbnail` (yt-dlp only knows about video formats).
+    """
+    info = _ytdlp_json(url)
+    if not info:
+        return [], "", ""
+    caption = sanitize_caption(info.get("description") or info.get("title") or "")
+    author = (info.get("uploader") or info.get("channel") or "").strip()
+    entries = info.get("entries") if info.get("_type") == "playlist" else [info]
+    items, seen = [], set()
+    for e in entries or []:
+        if not e:
+            continue
+        headers = e.get("http_headers") or {}
+        link = e.get("url")
+        kind = None
+        audio_url = None
+        if link and e.get("ext") in ("mp4", "webm", "m4v", "mov"):
+            kind = "video"
+            # yt-dlp lists carousel video slides as video-only DASH; prefer
+            # H.264 (best Telegram compatibility) and keep the separate audio
+            # track so we can mux it back with ffmpeg.
+            formats = e.get("formats") or []
+            videos = [f for f in formats
+                      if f.get("url") and f.get("vcodec") not in (None, "none")]
+            if videos:
+                avc = [f for f in videos
+                       if (f.get("vcodec") or "").startswith("avc1")]
+                pool = avc or videos
+                best = max(pool, key=lambda f: (
+                    f.get("height") or 0, f.get("tbr") or 0))
+                link = best["url"]
+                headers = best.get("http_headers") or headers
+            audios = [f for f in formats
+                      if f.get("url") and f.get("acodec") not in (None, "none")]
+            if audios:
+                best_a = max(audios, key=lambda f: f.get("tbr") or 0)
+                audio_url = best_a["url"]
+        if not kind:
+            link = e.get("thumbnail")
+            if not link:
+                thumbs = e.get("thumbnails") or []
+                link = thumbs[0].get("url") if thumbs else None
+            if link:
+                kind = "photo"
+        if not kind or link in seen:
+            continue
+        seen.add(link)
+        item = {"type": kind, "url": link, "headers": headers}
+        if audio_url:
+            item["audio_url"] = audio_url
+        items.append(item)
+    return items, caption, author
+
+
+def fetch_yt_post(post_id: str) -> tuple[list[dict], str, str]:
+    """Return (images, text, author) for a YouTube community post.
+
+    Reads `ytInitialData` from the public post page; `backstageImageRenderer`
+    nodes cover both single-image and `postMultiImageRenderer` (album) posts.
+    """
+    url = f"https://www.youtube.com/post/{post_id}?hl=en"
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": BROWSER_UA,
+                          "Accept-Language": "en-US,en;q=0.9"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            html = r.read().decode("utf-8", "replace")
+    except Exception as e:
+        log.warning("youtube post fetch failed %s: %s", post_id, e)
+        return [], "", ""
+    m = re.search(r"var ytInitialData\s*=\s*(\{.*?\});</script>", html, re.S)
+    if not m:
+        return [], "", ""
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return [], "", ""
+    post = _json_find_one(data, "backstagePostRenderer")
+    if not isinstance(post, dict):
+        return [], "", ""
+
+    def _text(node) -> str:
+        if not isinstance(node, dict):
+            return ""
+        runs = node.get("runs") or []
+        if runs:
+            return "".join(r.get("text", "") for r in runs)
+        return node.get("simpleText", "")
+
+    author = _text(post.get("authorText"))
+    body = _text(post.get("contentText"))
+    images = []
+    for node in _json_find_all(post.get("backstageAttachment") or {},
+                               "backstageImageRenderer"):
+        thumbs = (node.get("image") or {}).get("thumbnails") or []
+        if not thumbs:
+            continue
+        best = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
+        link = best.get("url") or ""
+        # Full-size URLs default to WebP; =s2048 returns a JPEG Telegram
+        # accepts as a photo (and keeps the album well under limits).
+        if link and re.search(r"=s\d+", link):
+            link = re.sub(r"=s\d+.*$", "=s2048", link)
+        elif link.startswith("https://yt3."):
+            link += "=s2048"
+        if link:
+            images.append({"type": "photo", "url": link, "headers": {}})
+    return images, sanitize_caption(body), author.strip()
+
+
+def _sniff_kind(path: str) -> str:
+    """'photo' for JPEG/PNG/WebP magic bytes, else 'video'."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+    except Exception:
+        return "video"
+    if head.startswith(b"\xff\xd8") or head.startswith(b"\x89PNG"):
+        return "photo"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "photo"
+    return "video"
+
+
+def _mux_audio(video_path: str, audio_path: str, dest: str) -> bool:
+    """Mux a separate DASH audio track into [video_path]; True on success."""
+    try:
+        r = subprocess.run(
+            [FFMPEG, "-y", "-loglevel", "error",
+             "-i", video_path, "-i", audio_path,
+             "-c", "copy", "-shortest", dest],
+            capture_output=True, timeout=180)
+        if r.returncode == 0 and os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            return True
+        log.warning("ffmpeg mux failed: %s", (r.stderr or b"")[:200])
+    except Exception as e:
+        log.warning("ffmpeg mux failed: %s", e)
+    return False
+
+
+def download_media_items(items: list[dict], tmpdir: str) -> tuple[list[dict], int]:
+    """Download media items into [tmpdir]; return ([{path,type}], failed)."""
+    out, failed = [], 0
+    for i, it in enumerate(items):
+        try:
+            headers = {"User-Agent": BROWSER_UA}
+            headers.update(it.get("headers") or {})
+            req = urllib.request.Request(it["url"], headers=headers)
+            ext = ".mp4" if it["type"] == "video" else ".jpg"
+            dest = os.path.join(tmpdir, f"{i:02d}{ext}")
+            with urllib.request.urlopen(req, timeout=90) as r:
+                size = r.headers.get("Content-Length")
+                if size and size.isdigit() and int(size) > DOC_LIMIT:
+                    failed += 1
+                    continue
+                with open(dest, "wb") as fh:
+                    shutil.copyfileobj(r, fh)
+            if os.path.getsize(dest) == 0:
+                raise IOError("empty file")
+            kind = _sniff_kind(dest)
+            if kind == "photo":
+                try:
+                    with open(dest, "rb") as fh:
+                        head = fh.read(12)
+                    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                        jpg = os.path.join(tmpdir, f"{i:02d}.jpg")
+                        r = subprocess.run(
+                            [FFMPEG, "-y", "-loglevel", "error",
+                             "-i", dest, "-q:v", "2", jpg],
+                            capture_output=True, timeout=120)
+                        if r.returncode == 0 and os.path.isfile(jpg):
+                            dest = jpg
+                except Exception as e:
+                    log.warning("webp convert failed: %s", e)
+            audio_url = it.get("audio_url")
+            if kind == "video" and audio_url:
+                audio_path = os.path.join(tmpdir, f"{i:02d}.m4a")
+                muxed = os.path.join(tmpdir, f"{i:02d}_mux.mp4")
+                try:
+                    areq = urllib.request.Request(
+                        audio_url, headers={"User-Agent": BROWSER_UA})
+                    with urllib.request.urlopen(areq, timeout=90) as ar, \
+                            open(audio_path, "wb") as afh:
+                        shutil.copyfileobj(ar, afh)
+                    if _mux_audio(dest, audio_path, muxed):
+                        dest = muxed
+                except Exception as e:
+                    log.warning("audio track download failed: %s", e)
+            out.append({"path": dest, "type": kind})
+        except Exception as e:
+            log.warning("media download failed (%s): %s", it.get("url", "")[:80], e)
+            failed += 1
+    return out, failed
+
+
 # ── Access control ──────────────────────────────────────────────────────
 def is_owner(update: Update) -> bool:
     """The MAIN admin: panel, /add /del, channel publishing."""
@@ -1064,11 +1338,32 @@ async def repost_to_channel(bot_obj, rec: dict) -> None:
     header and no bot signature — the channel posts as itself."""
     payload = rec["payload"]
     if rec.get("album") and len(payload) > 1:
-        media = []
-        for i, it in enumerate(payload):
-            media.append(InputMediaPhoto(media=it["file_id"],
-                                         caption=it.get("caption") if i == 0 else None))
-        await bot_obj.send_media_group(SHARE_CHANNEL, media)
+        # Albums are capped at 10 per media group; mixed photo/video carousels
+        # keep each item's own media type.
+        for start in range(0, len(payload), TG_ALBUM_LIMIT):
+            chunk = payload[start:start + TG_ALBUM_LIMIT]
+            if len(chunk) == 1:
+                it = chunk[0]
+                cap = it.get("caption") if start == 0 else None
+                if it["kind"] == "video":
+                    await bot_obj.send_video(
+                        SHARE_CHANNEL, video=it["file_id"], caption=cap,
+                        supports_streaming=it.get("supports_streaming", True))
+                else:
+                    await bot_obj.send_photo(
+                        SHARE_CHANNEL, photo=it["file_id"], caption=cap)
+                continue
+            media = []
+            for i, it in enumerate(chunk):
+                cap = it.get("caption") if (start == 0 and i == 0) else None
+                if it["kind"] == "video":
+                    media.append(InputMediaVideo(
+                        media=it["file_id"], caption=cap,
+                        supports_streaming=it.get("supports_streaming", True)))
+                else:
+                    media.append(InputMediaPhoto(
+                        media=it["file_id"], caption=cap))
+            await bot_obj.send_media_group(SHARE_CHANNEL, media)
         return
     if rec.get("multi_text"):
         for it in payload:
@@ -1690,6 +1985,33 @@ def _guest_fetch(url: str, note: str) -> dict:
             return {"error": "این پست ویدیو یا عکسی نداره (خصوصی/حذف‌شده یا API در دسترس نیست)."}
         return {"kind": "text", "caption": _link_safe_truncate(body, 4000)}
 
+    # YouTube community post: show the first image inline; the full album is
+    # downloaded in the private chat through the deep-link button.
+    ytp = YT_POST_RE.search(url or "")
+    if ytp:
+        images, body, author = fetch_yt_post(ytp.group(1))
+        if images:
+            return {"kind": "photo", "url": images[0]["url"],
+                    "source_url": url,
+                    "caption": _link_safe_truncate(own or body)}
+        return {"error": "عکسی در این پست پیدا نکردم — روی دکمه بزن."}
+
+    # Instagram /p/ post: first slide inline (photo or video); carousels keep
+    # the rest behind the deep-link button.
+    igp = IG_POST_RE.search(url or "")
+    if igp:
+        items, body, author = fetch_ig_items(url)
+        if items:
+            first = items[0]
+            work = {"kind": first["type"], "url": first["url"],
+                    "source_url": url,
+                    "direct": True, "headers": first.get("headers") or {},
+                    "caption": _link_safe_truncate(own or body)}
+            if first["type"] == "video":
+                work.update({"width": 0, "height": 0, "duration": 0})
+            return work
+        return {"error": "رسانه‌ای در این پست پیدا نکردم — روی دکمه بزن."}
+
     # Resolve ONE progressive (video+audio in a single file) stream URL.
     cmd = [
         YTDLP,
@@ -1827,12 +2149,34 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
 
     try:
         # Download to disk (same path as PV downloads).
-        path, err, _post_caption = await asyncio.to_thread(
-            run_ytdlp, source, GUEST_QUALITY, False)
-        if err:
-            await _guest_edit(ctx, inline_message_id, f"❌ {err}",
-                              reply_markup=reply_markup)
-            return
+        if work.get("direct") and work.get("url"):
+            # Instagram slides expose a direct CDN URL; yt-dlp can't fetch
+            # image-only posts, so pull the exact slide instead.
+            headers = {"User-Agent": BROWSER_UA}
+            headers.update(work.get("headers") or {})
+            dest = os.path.join(
+                DOWNLOAD_DIR,
+                "guest_" + secrets.token_hex(8)
+                + (".mp4" if kind == "video" else ".jpg"))
+            try:
+                req = urllib.request.Request(work["url"], headers=headers)
+                with urllib.request.urlopen(req, timeout=90) as r, open(dest, "wb") as fh:
+                    shutil.copyfileobj(r, fh)
+                path = dest
+            except Exception:
+                path, err, _post_caption = await asyncio.to_thread(
+                    run_ytdlp, source, GUEST_QUALITY, False)
+                if err:
+                    await _guest_edit(ctx, inline_message_id, f"❌ {err}",
+                                      reply_markup=reply_markup)
+                    return
+        else:
+            path, err, _post_caption = await asyncio.to_thread(
+                run_ytdlp, source, GUEST_QUALITY, False)
+            if err:
+                await _guest_edit(ctx, inline_message_id, f"❌ {err}",
+                                  reply_markup=reply_markup)
+                return
 
         size = os.path.getsize(path)
         if size > TG_FILE_LIMIT:
@@ -2048,6 +2392,19 @@ async def handle_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str)
     ig = IG_USER_RE.match(url)
     if ig and not IG_P_RE.search(url) and not IG_STORY_RE.search(url):
         await do_ig_profile(update, ctx, ig.group(1))
+        return
+
+    # YouTube community post (multi-image album) → no quality picker.
+    ytp = YT_POST_RE.search(url)
+    if ytp and not text.strip().startswith("/mp3"):
+        await do_yt_post(update, ctx, ytp.group(1), user_caption=text)
+        return
+
+    # Instagram /p/ post: single photo, single video, or carousel album.
+    # /reel/ and /tv/ stay on the normal video/quality flow below.
+    igp = IG_POST_RE.search(url)
+    if igp:
+        await do_ig_post(update, ctx, url, user_caption=text)
         return
 
     # X/Twitter multi-photo fast path: no quality picker, album straight away.
@@ -2335,6 +2692,148 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
         ACTIVE.discard(chat_id)
 
 
+async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None):
+    """Send downloaded {"path","type"} items as one album (≤10/group) or one media."""
+    sent_all = []
+    for start in range(0, len(items), TG_ALBUM_LIMIT):
+        chunk = items[start:start + TG_ALBUM_LIMIT]
+        if len(chunk) == 1:
+            it = chunk[0]
+            cap = caption if start == 0 else None
+            with open(it["path"], "rb") as fh:
+                if it["type"] == "photo":
+                    msg = await ctx.bot.send_photo(chat_id, photo=fh, caption=cap)
+                else:
+                    msg = await ctx.bot.send_video(
+                        chat_id, video=fh, caption=cap, supports_streaming=True)
+            sent_all.append(msg)
+            continue
+        handles, media = [], []
+        try:
+            for i, it in enumerate(chunk):
+                fh = open(it["path"], "rb")
+                handles.append(fh)
+                cap = caption if (start == 0 and i == 0) else None
+                if it["type"] == "photo":
+                    media.append(InputMediaPhoto(media=fh, caption=cap))
+                else:
+                    media.append(InputMediaVideo(
+                        media=fh, caption=cap, supports_streaming=True))
+            sent_all.extend(await ctx.bot.send_media_group(chat_id, media))
+        finally:
+            for fh in handles:
+                fh.close()
+    return sent_all
+
+
+async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
+                     user_caption: str = ""):
+    """Instagram /p/ post: single photo, single video, or a carousel album."""
+    chat_id = update.effective_chat.id
+    ACTIVE.add(chat_id)
+    wait_msg = None
+    tmpdir = None
+    try:
+        wait_msg = await update.message.reply_text("📸 در حال بررسی پست اینستاگرام...")
+        items, post_text, author = await asyncio.to_thread(fetch_ig_items, url)
+        if not items:
+            await wait_msg.edit_text(
+                "❌ عکس/ویدیویی برای این پست پیدا نکردم "
+                "(خصوصی/حذف‌شده یا محدودیت اینستاگرام).")
+            return
+        label = (f"📸 {len(items)} اسلاید" if len(items) > 1
+                 else "📸 پست اینستاگرام")
+        await wait_msg.edit_text(f"{label} پیدا شد — ⏳ در حال دانلود...")
+        await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
+        tmpdir = tempfile.mkdtemp(prefix="ig_", dir=DOWNLOAD_DIR)
+        paths, failed = await asyncio.to_thread(download_media_items, items, tmpdir)
+        if not paths:
+            await wait_msg.edit_text("❌ دانلود رسانه‌های پست شکست خورد.")
+            return
+        own = user_note(user_caption)
+        cap = own or post_text
+        if mode_of(chat_id) == "pro" and cap:
+            cap = "\n".join(_sig_parts(cap, author, pro=True))
+        cap = _link_safe_truncate(cap) if cap else None
+        sent = await _send_media_album(ctx, chat_id, paths, cap)
+        if sent and mode_of(chat_id) == "pro":
+            try:
+                await sent[-1].edit_reply_markup(
+                    reply_markup=await add_share(update, sent, "album"))
+            except Exception:
+                log.exception("share kb attach failed")
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        if failed:
+            await update.message.reply_text(f"⚠️ {failed} اسلاید دانلود نشد.")
+    except Exception as e:
+        log.exception("ig post failed")
+        try:
+            if wait_msg:
+                await wait_msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+        except Exception:
+            pass
+    finally:
+        if tmpdir:
+            cleanup_dir(tmpdir)
+        ACTIVE.discard(chat_id)
+
+
+async def do_yt_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: str,
+                     user_caption: str = ""):
+    """YouTube community post: send its images (single photo or album)."""
+    chat_id = update.effective_chat.id
+    ACTIVE.add(chat_id)
+    wait_msg = None
+    tmpdir = None
+    try:
+        wait_msg = await update.message.reply_text("🖼️ در حال بررسی پست یوتیوب...")
+        images, post_text, author = await asyncio.to_thread(fetch_yt_post, post_id)
+        if not images:
+            await wait_msg.edit_text(
+                "❌ عکسی در این پست پیدا نکردم (پست متنی/نظرسنجی یا حذف‌شده).")
+            return
+        await wait_msg.edit_text(
+            f"🖼️ {len(images)} عکس پیدا شد — ⏳ در حال دانلود...")
+        await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
+        tmpdir = tempfile.mkdtemp(prefix="ytpost_", dir=DOWNLOAD_DIR)
+        paths, failed = await asyncio.to_thread(download_media_items, images, tmpdir)
+        if not paths:
+            await wait_msg.edit_text("❌ دانلود عکس‌های پست شکست خورد.")
+            return
+        own = user_note(user_caption)
+        cap = own or post_text
+        if mode_of(chat_id) == "pro" and cap:
+            cap = "\n".join(_sig_parts(cap, author, pro=True))
+        cap = _link_safe_truncate(cap) if cap else None
+        sent = await _send_media_album(ctx, chat_id, paths, cap)
+        if sent and mode_of(chat_id) == "pro":
+            try:
+                await sent[-1].edit_reply_markup(
+                    reply_markup=await add_share(update, sent, "album"))
+            except Exception:
+                log.exception("share kb attach failed")
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        if failed:
+            await update.message.reply_text(f"⚠️ {failed} عکس دانلود نشد.")
+    except Exception as e:
+        log.exception("youtube post failed")
+        try:
+            if wait_msg:
+                await wait_msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+        except Exception:
+            pass
+    finally:
+        if tmpdir:
+            cleanup_dir(tmpdir)
+        ACTIVE.discard(chat_id)
+
+
 async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: str,
                           quality: str, edit_msg_id: int | None = None,
                           user_caption: str = ""):
@@ -2462,6 +2961,7 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
             return
 
         size = os.path.getsize(path)
+        is_image = not audio_only and _sniff_kind(path) == "photo"
         fallback = os.path.splitext(os.path.basename(path or ""))[0][:60]
         # user's own note (text besides the link) > post caption > filename
         caption = user_note(user_caption) or post_caption or fallback
@@ -2480,9 +2980,13 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
             return
 
         sent = None
+        if is_image:
+            await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
         with open(path, "rb") as fh:
             if audio_only:
                 sent = await update.effective_chat.send_audio(audio=fh, title=caption[:64])
+            elif is_image:
+                sent = await update.effective_chat.send_photo(photo=fh, caption=caption)
             elif size <= TG_FILE_LIMIT:
                 sent = await update.effective_chat.send_video(
                     video=fh, caption=caption, supports_streaming=True

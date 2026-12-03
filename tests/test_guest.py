@@ -685,6 +685,174 @@ def test_panel():
         bot.AWAIT_ADD.update(orig_await)
 
 
+def test_media_posts():
+    """Instagram carousel + YouTube community post parsing and album sending."""
+    # --- URL routing patterns -------------------------------------------
+    m = bot.YT_POST_RE.search("https://www.youtube.com/post/Ugkx5QH9-Xr0EWb")
+    check("YT post regex matches /post/", bool(m) and m.group(1).startswith("Ugkx"))
+    m = bot.IG_POST_RE.search("https://www.instagram.com/p/DZu7Q-gm3Ms/")
+    check("IG post regex matches /p/", bool(m) and m.group(1) == "DZu7Q-gm3Ms")
+    check("IG reel stays on the video flow",
+          not bot.IG_POST_RE.search("https://www.instagram.com/reel/ABC123/"))
+
+    # --- magic-byte sniffing --------------------------------------------
+    tmp = tempfile.mkdtemp()
+    jpg = os.path.join(tmp, "a.jpg")
+    with open(jpg, "wb") as fh:
+        fh.write(b"\xff\xd8\xff\xe0" + b"0" * 12)
+    png = os.path.join(tmp, "b.png")
+    with open(png, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + b"0" * 8)
+    webp = os.path.join(tmp, "c.webp")
+    with open(webp, "wb") as fh:
+        fh.write(b"RIFF\x00\x00\x00\x00WEBP" + b"0" * 4)
+    mp4 = os.path.join(tmp, "d.mp4")
+    with open(mp4, "wb") as fh:
+        fh.write(b"\x00\x00\x00\x20ftypisom" + b"0" * 4)
+    check("sniff jpeg as photo", bot._sniff_kind(jpg) == "photo")
+    check("sniff png as photo", bot._sniff_kind(png) == "photo")
+    check("sniff webp as photo", bot._sniff_kind(webp) == "photo")
+    check("sniff mp4 as video", bot._sniff_kind(mp4) == "video")
+
+    # --- Instagram carousel metadata (fake yt-dlp JSON) ------------------
+    fake_info = {
+        "_type": "playlist", "description": "carousel cap", "uploader": "Creator",
+        "entries": [
+            {"id": "img", "ext": None, "thumbnail": "https://cdn.example/i.jpg"},
+            {"id": "vid", "ext": "mp4", "url": "https://cdn.example/fallback.mp4",
+             "formats": [
+                 {"url": "https://cdn.example/v1080.mp4", "vcodec": "vp09",
+                  "height": 1350, "tbr": 1000},
+                 {"url": "https://cdn.example/v720.mp4", "vcodec": "avc1.4d",
+                  "height": 720, "tbr": 800},
+                 {"url": "https://cdn.example/a.m4a", "vcodec": "none",
+                  "acodec": "mp4a.40.5", "tbr": 7},
+             ]},
+        ],
+    }
+    orig_json = bot._ytdlp_json
+    bot._ytdlp_json = lambda u: fake_info
+    try:
+        items, cap, author = bot.fetch_ig_items("https://instagram.com/p/X/")
+    finally:
+        bot._ytdlp_json = orig_json
+    check("IG carousel yields image + video", [i["type"] for i in items] == ["photo", "video"])
+    check("IG image uses the full thumbnail",
+          items[0]["url"] == "https://cdn.example/i.jpg")
+    check("IG video prefers H.264", items[1]["url"] == "https://cdn.example/v720.mp4")
+    check("IG video keeps the DASH audio track",
+          items[1].get("audio_url") == "https://cdn.example/a.m4a")
+    check("IG caption from the post", cap == "carousel cap" and author == "Creator")
+
+    # --- YouTube community post (fake post page) ------------------------
+    post = {
+        "backstagePostRenderer": {
+            "authorText": {"runs": [{"text": "MrBeast"}]},
+            "contentText": {"runs": [{"text": "World Cup was fun"}]},
+            "backstageAttachment": {"postMultiImageRenderer": {"images": [
+                {"backstageImageRenderer": {"image": {"thumbnails": [
+                    {"url": "https://yt3.ggpht.com/a=s4000-c-fcrop64=1,00-rw-nd-v1",
+                     "width": 4000, "height": 4000}]}}},
+                {"backstageImageRenderer": {"image": {"thumbnails": [
+                    {"url": "https://yt3.ggpht.com/b=s3024-c-fcr",
+                     "width": 3024, "height": 3024}]}}},
+            ]}},
+        }
+    }
+    html = ("<html><script>var ytInitialData = "
+            + json.dumps({"contents": post}) + ";</script></html>").encode()
+
+    class FakeResp:
+        def __init__(self, data):
+            self.data = data
+        def read(self):
+            return self.data
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    orig_open = bot.urllib.request.urlopen
+    bot.urllib.request.urlopen = lambda req, timeout=0: FakeResp(html)
+    try:
+        images, text, author = bot.fetch_yt_post("Ugkx5QH9")
+    finally:
+        bot.urllib.request.urlopen = orig_open
+    check("YT post finds all images", len(images) == 2)
+    check("YT post text", text == "World Cup was fun")
+    check("YT post author", author == "MrBeast")
+    check("YT image requested as JPEG (s2048)",
+          all(i["url"].endswith("=s2048") for i in images))
+
+    # --- album chunking: 10 per media group, leftover as single ----------
+    paths = []
+    for i in range(11):
+        p = os.path.join(tmp, f"m{i:02d}.jpg")
+        with open(p, "wb") as fh:
+            fh.write(b"\xff\xd8\xff\xe0" + b"0" * 12)
+        paths.append(p)
+
+    class AlbumBot:
+        def __init__(self):
+            self.groups = []
+            self.singles = []
+        async def send_media_group(self, chat_id, media):
+            self.groups.append(len(media))
+            return [SimpleNamespace(photo=[SimpleNamespace(file_id="p")],
+                                    video=None, caption=None) for _ in media]
+        async def send_photo(self, chat_id, photo=None, caption=None):
+            self.singles.append(("photo", caption))
+            return SimpleNamespace(photo=[SimpleNamespace(file_id="p")],
+                                   video=None, caption=caption)
+        async def send_video(self, chat_id, video=None, caption=None, **kw):
+            self.singles.append(("video", caption))
+            return SimpleNamespace(photo=None, video=SimpleNamespace(file_id="v"),
+                                   caption=caption)
+
+    ab = AlbumBot()
+    items = [{"path": p, "type": "photo"} for p in paths]
+    sent = run(bot._send_media_album(SimpleNamespace(bot=ab), 1, items, "cap"))
+    check("album chunks at 10", ab.groups == [10])
+    check("album leftover sent as one photo",
+          ab.singles == [("photo", None)])
+    check("album returns every sent message", len(sent) == 11)
+
+    # --- handle_link routes both new post types -------------------------
+    calls = []
+    orig_yt, orig_ig, orig_dl = bot.do_yt_post, bot.do_ig_post, bot.do_download
+
+    async def fake_yt(update, ctx, pid, user_caption=""):
+        calls.append(("yt", pid))
+
+    async def fake_ig(update, ctx, url, user_caption=""):
+        calls.append(("ig", url))
+
+    async def fake_dl(update, ctx, url, quality, **kw):
+        calls.append(("dl", url))
+
+    bot.do_yt_post, bot.do_ig_post, bot.do_download = fake_yt, fake_ig, fake_dl
+    orig_mode = bot.MODES.get(OWNER)
+    bot.MODES[OWNER] = "quick"
+    try:
+        upd = mk_plain(OWNER, "https://www.youtube.com/post/UgkxABC")
+        run(bot.handle_link(upd, SimpleNamespace(), upd.message.text))
+        upd = mk_plain(OWNER, "https://www.instagram.com/p/ABC123/")
+        run(bot.handle_link(upd, SimpleNamespace(), upd.message.text))
+        upd = mk_plain(OWNER, "https://www.instagram.com/reel/ABC123/")
+        run(bot.handle_link(upd, SimpleNamespace(), upd.message.text))
+    finally:
+        bot.do_yt_post, bot.do_ig_post, bot.do_download = orig_yt, orig_ig, orig_dl
+        if orig_mode is None:
+            bot.MODES.pop(OWNER, None)
+        else:
+            bot.MODES[OWNER] = orig_mode
+    check("handle_link routes YouTube post", ("yt", "UgkxABC") in calls)
+    check("handle_link routes Instagram /p/",
+          ("ig", "https://www.instagram.com/p/ABC123/") in calls)
+    check("handle_link keeps reels on the video flow",
+          any(c[0] == "dl" for c in calls))
+
+
 def test_app_wiring():
     app = bot.Application.builder().token("123456:ABCDEF").build()
     if bot.GUEST_MODE:
@@ -748,8 +916,8 @@ def test_start_gate_for_strangers():
 for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
-           test_multi_user, test_panel, test_app_wiring, test_start_redeem,
-           test_start_gate_for_strangers]:
+           test_multi_user, test_panel, test_media_posts, test_app_wiring,
+           test_start_redeem, test_start_gate_for_strangers]:
     print("\n--", fn.__name__)
     fn()
 

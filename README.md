@@ -22,6 +22,7 @@
 |---|---|
 | 🎬 **Quality picker** | 480p / 720p / 1080p / Best, or a one-tap **⚡ Quick** mode that just delivers. |
 | 🖼️ **X photo albums** | Multi-photo posts arrive as one Telegram album — no quality prompt. |
+| 📸 **Instagram & YouTube posts** | Instagram `/p/` carousels and YouTube community posts with multiple images arrive as photo albums. |
 | 🎙️ **`/mp3`** | Prefix any link with `/mp3` to extract audio only. |
 | 📸 **`/dp`** | Instagram profile-picture downloader. |
 | 📝 **Captions & threads** | Post text, author signature and full self-reply chains are preserved. |
@@ -258,6 +259,7 @@ python bot.py
 ### استفاده
 
 * لینک بفرست → انتخاب کیفیت (یا حالت ⚡ سریع برای تحویل خودکار)
+* پست اسلایدی اینستاگرام (`/p/...`) و پست کامیونیتی یوتیوب (`/post/...`) → همهٔ عکس‌ها/اسلایدها به‌صورت آلبوم
 * `/mp3` قبل از لینک → فقط صدا
 * `/dp username` → عکس پروفایل اینستاگرام
 * توی هر چتی ربات رو `@منشن` کن → همون‌جا جواب می‌ده و فایل رو هم نمایش می‌ده
