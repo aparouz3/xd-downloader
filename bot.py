@@ -2327,6 +2327,24 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                  getattr(msg, "guest_bot_caller_user", None))
         log.info("guest msg api_kwargs keys: %s",
                  sorted(getattr(msg, "api_kwargs", {}) or {}))
+        # The summoning CHAT (the group) may ride along as
+        # guest_bot_caller_chat on the message — that id, unlike msg.chat.id,
+        # may be the real address. Probe it the same harmless way.
+        for cand in (getattr(msg, "guest_bot_caller_chat", None),
+                     getattr(getattr(msg, "reply_to_message", None),
+                             "guest_bot_caller_chat", None)):
+            if cand is None or getattr(cand, "id", None) in (None, msg.chat.id):
+                continue
+            log.info("guest caller_chat: id=%s type=%s title=%r username=%r",
+                     cand.id, cand.type, getattr(cand, "title", None),
+                     getattr(cand, "username", None))
+            try:
+                await ctx.bot.send_chat_action(cand.id, ChatAction.UPLOAD_PHOTO)
+                log.info("guest caller probe: sendChatAction OK for %s",
+                         cand.id)
+            except Exception as exc:  # noqa: BLE001 - probe must never break
+                log.info("guest caller probe: sendChatAction FAILED for %s: %s",
+                         cand.id, exc)
     except Exception as exc:  # pragma: no cover - logging must never break
         log.info("guest update raw unavailable: %s", exc)
     try:
