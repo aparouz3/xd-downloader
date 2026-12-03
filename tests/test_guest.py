@@ -421,16 +421,17 @@ def test_guest_delivery():
 
 
 def test_guest_carousel_album():
-    """A multi-slide post can only ever show ONE message — and that is fine.
+    """Every slide must reach the chat that asked — without any chat send.
 
-    `answerGuestQuery` builds exactly one message, and a guest chat id is NOT
-    addressable with the normal Bot API (PTB: the guest chat "may not coincide
-    with other existing bot chats sharing the same identifier" — sending to it
-    landed in a DIFFERENT real chat once, so the album vanished and the inline
-    slide disappeared with it). So the reply must NEVER push an album
-    anywhere: it upgrades in place with slide 1, spells out the slide count,
-    and keeps the deep-link button that fetches the full set in the private
-    chat. Single-item posts stay exactly as they were.
+    A guest chat id is NOT addressable with the normal Bot API (PTB: the guest
+    chat "may not coincide with other existing bot chats sharing the same
+    identifier" — sending an album to it landed in a DIFFERENT real chat), so
+    `send_media_group(chat_id)` is banned from the guest path entirely. The
+    only handle on that chat is the guest query itself, so slide 1 upgrades the
+    reply in place and the remaining slides are offered as EXTRA answers to
+    the same query. If Telegram refuses a second answer (single-use query) the
+    reply keeps the honest slide count plus the deep-link button instead.
+    Single-item posts stay exactly as they were.
     """
     bot.GUEST_LAST.clear()
     bot.FILE_CACHE.clear()
@@ -448,12 +449,22 @@ def test_guest_carousel_album():
                           for i in range(n)],
                 "caption": caption}
 
+    class SingleAnswerBot(DeliverBot):
+        """Telegram's documented behaviour: one answer per guest query."""
+
+        async def answer_guest_query(self, guest_query_id, result, **kw):
+            if self.calls:
+                raise BadRequest("QUERY_ID_INVALID: query already answered")
+            return await super().answer_guest_query(guest_query_id, result,
+                                                     **kw)
+
     async def drain():
         for t in list(bot._GUEST_TASKS):
             await t
 
     async def scenario():
-        # --- G) 3 slides: nothing is sent to ANY chat; slide 1 inline
+        # --- G) 3 slides: slide 1 upgrades the reply, slides 2 and 3 are
+        #        extra answers to the SAME query (nothing else is ever sent)
         url = base + "g"
         bot.GUEST_LAST.clear()
         bot.GUEST_ALLOWED_IDS = {777, bot.ALLOWED_USER_ID}
@@ -462,7 +473,13 @@ def test_guest_carousel_album():
         await bot._handle_guest(mk_update(f"@xdbot {url}", uid=777),
                                 SimpleNamespace(bot=fake))
         await drain()
-        check("G: one guest reply", len(fake.calls) == 1)
+        check("G: one guest reply plus one answer per extra slide",
+              len(fake.calls) == 3)
+        check("G: every answer uses the same guest query",
+              {qid for qid, _ in fake.calls} == {"gq1"})
+        check("G: extra answers carry slides 2 and 3",
+              [r.photo_url for _, r in fake.calls[1:]]
+              == ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"])
         check("G: no album pushed anywhere", not fake.media_groups)
         check("G: nothing sent to any chat (mention or not)", not fake.sent)
         check("G: admin chat never targeted",
@@ -470,30 +487,33 @@ def test_guest_carousel_album():
         check("G: slide 1 upgraded inline", len(fake.media_edits) == 1
               and fake.media_edits[0][0].media == "https://cdn.example/0.jpg")
         cap = fake.media_edits[0][0].caption or ""
-        check("G: caption announces the slide count", "3 اسلاید" in cap)
-        check("G: caption points at the deep-link button", "پیوی" in cap)
+        check("G: no fallback notice when every slide landed",
+              "اسلاید" not in cap)
         check("G: caption keeps the post text", "post text" in cap)
         check("G: deep-link button kept as fallback", not fake.markup_edits)
         bot.GUEST_ALLOWED_IDS = orig_ids
 
-        # --- H) a bigger carousel behaves identically
+        # --- H) Telegram allows only ONE answer: slide 1 + count + button
         url = base + "h"
         bot.GUEST_LAST.clear()
         bot._guest_fetch = lambda u, n: work(4, caption="cap")
-        fake = DeliverBot()
+        fake = SingleAnswerBot()
         await bot._handle_guest(mk_update(f"@xdbot {url}"),
                                 SimpleNamespace(bot=fake))
         await drain()
+        check("H: single-use query: only the first answer lands",
+              len(fake.calls) == 1)
         check("H: still no album", not fake.media_groups and not fake.sent)
         check("H: slide 1 upgraded inline",
               len(fake.media_edits) == 1
               and fake.media_edits[0][0].media == "https://cdn.example/0.jpg")
         cap = fake.media_edits[0][0].caption or ""
         check("H: caption says how many slides", "4 اسلاید" in cap)
+        check("H: caption points at the deep-link button", "پیوی" in cap)
         check("H: caption keeps the post text", "cap" in cap)
         check("H: deep-link button kept", not fake.markup_edits)
 
-        # --- I) a single-item post is untouched (no count notice)
+        # --- I) a single-item post is untouched (no count notice, no extras)
         url = base + "i"
         bot.GUEST_LAST.clear()
         bot._guest_fetch = lambda u, n: work(1)
@@ -501,6 +521,7 @@ def test_guest_carousel_album():
         await bot._handle_guest(mk_update(f"@xdbot {url}"),
                                 SimpleNamespace(bot=fake))
         await drain()
+        check("I: single slide answers the query once", len(fake.calls) == 1)
         check("I: single slide sends nothing", not fake.sent)
         check("I: single slide upgraded inline", len(fake.media_edits) == 1)
         check("I: no slide-count notice on a single item",
@@ -515,6 +536,8 @@ def test_guest_carousel_album():
         check("J: _guest_deliver never calls send_photo/video",
               "send_photo(" not in deliver_src
               and "send_video(" not in deliver_src)
+        check("J: _guest_deliver never targets a chat id",
+              "send_message(" not in deliver_src)
 
     run(scenario())
 

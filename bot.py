@@ -2253,12 +2253,14 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
 
 async def _guest_deliver(ctx, url: str, note: str,
                          inline_message_id: str | None,
-                         reply_markup=None) -> None:
+                         reply_markup=None,
+                         query_id: str | None = None) -> None:
     """Background: resolve a public stream URL and upgrade the inline reply.
 
-    This reply is the ONLY place guest content ever appears. Nothing is sent
-    to any private chat — not the admin's, not the guest's. When no direct
-    URL can be resolved, the deep-link button simply stays on the reply.
+    This reply is the ONLY place guest content ever appears on its own.
+    Nothing is sent to any private chat — not the admin's, not the guest's.
+    When no direct URL can be resolved, the deep-link button simply stays on
+    the reply.
     """
     key = cache_key(url)
     GUEST_INFLIGHT.add(key)
@@ -2276,21 +2278,48 @@ async def _guest_deliver(ctx, url: str, note: str,
             await _guest_edit(ctx, inline_message_id, work["caption"],
                               reply_markup=reply_markup)
             return
-        # A carousel / multi-image post: `answerGuestQuery` can build exactly
-        # ONE message and a guest chat id is NOT addressable with the normal
-        # Bot API (PTB: the guest chat "may not coincide with other existing
-        # bot chats sharing the same identifier" — sending to it lands in a
-        # DIFFERENT real chat, which is exactly what happened once). So the
-        # reply carries slide 1 plus an honest slide count, and the deep-link
-        # button below it is what fetches the full album in the private chat.
+        # A carousel / multi-image post. Two hard constraints collide:
+        #   * `answerGuestQuery` is documented as ONE reply per query, and
+        #   * a guest chat id is NOT addressable with the normal Bot API (PTB:
+        #     the guest chat "may not coincide with other existing bot chats
+        #     sharing the same identifier" — sending to it lands in a
+        #     DIFFERENT real chat, which is exactly what happened once).
+        # So the only handle we have on that chat is this query. Try to spend
+        # it more than once: if Telegram accepts a second answer, every further
+        # slide becomes a real message in the chat that asked. If it refuses,
+        # we keep slide 1 plus an honest slide count and the deep-link button.
         items = work.get("items") or []
-        if len(items) > 1:
+        extra = 0
+        if len(items) > 1 and query_id:
+            for n, it in enumerate(items[1:1 + TG_ALBUM_LIMIT], start=2):
+                rid = "g" + secrets.token_hex(4)
+                try:
+                    if it.get("type") == "video":
+                        res = InlineQueryResultVideo(
+                            id=rid, title=f"slide {n}", video_url=it["url"],
+                            mime_type="video/mp4", thumbnail_url=it["url"])
+                    else:
+                        res = InlineQueryResultPhoto(
+                            id=rid, title=f"slide {n}", photo_url=it["url"],
+                            thumbnail_url=it["url"])
+                except Exception as exc:  # noqa: BLE001 - malformed result
+                    log.info("guest extra answer unusable at slide %d: %s",
+                             n, exc)
+                    break
+                try:
+                    await ctx.bot.answer_guest_query(query_id, res)
+                    extra += 1
+                except Exception as exc:  # noqa: BLE001 - single-use query
+                    log.info("guest extra answer rejected at slide %d: %s",
+                             n, exc)
+                    break
+            log.info("guest carousel: %d slides, %d extra answers accepted",
+                     len(items), extra)
+        if len(items) > 1 and extra < len(items) - 1:
             notice = (f"📸 {len(items)} اسلاید — همه با دکمهٔ "
                       f"«📥 دریافت در پیوی» ⬇️")
             work["caption"] = _link_safe_truncate(
                 notice + ("\n\n" + work["caption"] if work.get("caption") else ""))
-            log.info("guest carousel: %d slides, single inline message only",
-                     len(items))
         await _guest_upgrade(ctx, inline_message_id, work,
                              reply_markup=reply_markup)
     except Exception:
@@ -2307,6 +2336,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.guest_message
     if msg is None or not msg.guest_query_id:
         return
+    user = msg.from_user
     # Diagnostic: a guest chat id is NOT guaranteed to be addressable with the
     # normal Bot API, so record exactly what Telegram hands us for a mention —
     # and whether that id is even writable with the normal methods. A
@@ -2361,7 +2391,6 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:  # noqa: BLE001 - a probe must never break flow
         log.info("guest chat probe: getChat FAILED for %s: %s",
                  msg.chat.id, exc)
-    user = msg.from_user
     if user is None or user.is_bot:
         return
     if msg.chat.type not in ("private", "group", "supergroup"):
@@ -2440,7 +2469,8 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     _spawn(_guest_deliver(ctx, url, note,
                           getattr(sent, "inline_message_id", None),
-                          reply_markup))
+                          reply_markup,
+                          query_id=msg.guest_query_id))
 
 
 async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
