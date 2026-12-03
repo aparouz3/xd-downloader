@@ -239,7 +239,8 @@ class DeliverBot(FakeBot):
         return True
 
     async def edit_message_media(self, media, **kw):
-        self.media_edits.append((media, kw.get("inline_message_id")))
+        self.media_edits.append((media, kw.get("inline_message_id"),
+                                 kw.get("reply_markup")))
         return True
 
     async def edit_message_reply_markup(self, **kw):
@@ -421,17 +422,16 @@ def test_guest_delivery():
 
 
 def test_guest_carousel_album():
-    """Every slide must reach the chat that asked — without any chat send.
+    """Every slide must reach the chat that asked — inside ONE message.
 
-    A guest chat id is NOT addressable with the normal Bot API (PTB: the guest
-    chat "may not coincide with other existing bot chats sharing the same
-    identifier" — sending an album to it landed in a DIFFERENT real chat), so
-    `send_media_group(chat_id)` is banned from the guest path entirely. The
-    only handle on that chat is the guest query itself, so slide 1 upgrades the
-    reply in place and the remaining slides are offered as EXTRA answers to
-    the same query. If Telegram refuses a second answer (single-use query) the
-    reply keeps the honest slide count plus the deep-link button instead.
-    Single-item posts stay exactly as they were.
+    Telegram accepts exactly one answer per guest query (a second attempt is
+    rejected as an invalid/expired query) and a guest chat id is NOT
+    addressable with the normal Bot API, so an album can never be posted
+    there. The reply therefore becomes a single still grid image holding all
+    the slides (no GIF, no video) and the deep-link button must stay attached
+    to every media edit — dropping it is what made the private-chat route
+    undiscoverable. If the grid cannot be built, slide 1 is shown with the
+    slide count instead. Single-item posts stay exactly as they were.
     """
     bot.GUEST_LAST.clear()
     bot.FILE_CACHE.clear()
@@ -439,6 +439,9 @@ def test_guest_carousel_album():
     bot.GUEST_DELIVER = True
     orig_fetch = bot._guest_fetch
     orig_ids = bot.GUEST_ALLOWED_IDS
+    orig_stills = bot._mosaic_stills
+    orig_compose = bot._compose_mosaic
+    orig_publish = bot.publish_public_file
     base = "https://example.com/"
 
     def work(n, caption="post text"):
@@ -449,85 +452,95 @@ def test_guest_carousel_album():
                           for i in range(n)],
                 "caption": caption}
 
-    class SingleAnswerBot(DeliverBot):
-        """Telegram's documented behaviour: one answer per guest query."""
+    calls = {"stills": 0}
 
-        async def answer_guest_query(self, guest_query_id, result, **kw):
-            if self.calls:
-                raise BadRequest("QUERY_ID_INVALID: query already answered")
-            return await super().answer_guest_query(guest_query_id, result,
-                                                     **kw)
+    def fake_stills(items, tmpdir):
+        calls["stills"] += 1
+        return [os.path.join(tmpdir, f"{i}.jpg") for i in range(len(items))]
+
+    def fake_compose(stills, out):
+        open(out, "wb").write(b"JPEGGRID")
+        return True
+
+    def fake_publish(path):
+        return "https://pub.example/mosaic.jpg", "mosaic.jpg"
 
     async def drain():
         for t in list(bot._GUEST_TASKS):
             await t
 
     async def scenario():
-        # --- G) 3 slides: slide 1 upgrades the reply, slides 2 and 3 are
-        #        extra answers to the SAME query (nothing else is ever sent)
+        # --- G) 3 slides: one grid image in the reply, button attached
         url = base + "g"
         bot.GUEST_LAST.clear()
         bot.GUEST_ALLOWED_IDS = {777, bot.ALLOWED_USER_ID}
         bot._guest_fetch = lambda u, n: work(3)
+        bot._mosaic_stills = fake_stills
+        bot._compose_mosaic = fake_compose
+        bot.publish_public_file = fake_publish
         fake = DeliverBot()
         await bot._handle_guest(mk_update(f"@xdbot {url}", uid=777),
                                 SimpleNamespace(bot=fake))
         await drain()
-        check("G: one guest reply plus one answer per extra slide",
-              len(fake.calls) == 3)
-        check("G: every answer uses the same guest query",
-              {qid for qid, _ in fake.calls} == {"gq1"})
-        check("G: extra answers carry slides 2 and 3",
-              [r.photo_url for _, r in fake.calls[1:]]
-              == ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"])
+        check("G: one guest reply", len(fake.calls) == 1)
         check("G: no album pushed anywhere", not fake.media_groups)
         check("G: nothing sent to any chat (mention or not)", not fake.sent)
         check("G: admin chat never targeted",
               not any(c == bot.ALLOWED_USER_ID for c, _ in fake.sent))
-        check("G: slide 1 upgraded inline", len(fake.media_edits) == 1
-              and fake.media_edits[0][0].media == "https://cdn.example/0.jpg")
+        check("G: reply upgraded to the grid image",
+              len(fake.media_edits) == 1
+              and fake.media_edits[0][0].media
+              == "https://pub.example/mosaic.jpg")
+        check("G: grid edit keeps the deep-link button",
+              fake.media_edits[0][2] is not None)
         cap = fake.media_edits[0][0].caption or ""
-        check("G: no fallback notice when every slide landed",
-              "اسلاید" not in cap)
+        check("G: caption counts the slides", "3 اسلاید" in cap)
+        check("G: caption points at the deep-link button", "پیوی" in cap)
         check("G: caption keeps the post text", "post text" in cap)
-        check("G: deep-link button kept as fallback", not fake.markup_edits)
+        check("G: no markup edit needed (button travels with the media)",
+              not fake.markup_edits)
         bot.GUEST_ALLOWED_IDS = orig_ids
 
-        # --- H) Telegram allows only ONE answer: slide 1 + count + button
+        # --- H) the grid cannot be built: slide 1 + count + button
         url = base + "h"
         bot.GUEST_LAST.clear()
         bot._guest_fetch = lambda u, n: work(4, caption="cap")
-        fake = SingleAnswerBot()
-        await bot._handle_guest(mk_update(f"@xdbot {url}"),
-                                SimpleNamespace(bot=fake))
-        await drain()
-        check("H: single-use query: only the first answer lands",
-              len(fake.calls) == 1)
-        check("H: still no album", not fake.media_groups and not fake.sent)
-        check("H: slide 1 upgraded inline",
-              len(fake.media_edits) == 1
-              and fake.media_edits[0][0].media == "https://cdn.example/0.jpg")
-        cap = fake.media_edits[0][0].caption or ""
-        check("H: caption says how many slides", "4 اسلاید" in cap)
-        check("H: caption points at the deep-link button", "پیوی" in cap)
-        check("H: caption keeps the post text", "cap" in cap)
-        check("H: deep-link button kept", not fake.markup_edits)
-
-        # --- I) a single-item post is untouched (no count notice, no extras)
-        url = base + "i"
-        bot.GUEST_LAST.clear()
-        bot._guest_fetch = lambda u, n: work(1)
+        bot._compose_mosaic = lambda s, o: False
         fake = DeliverBot()
         await bot._handle_guest(mk_update(f"@xdbot {url}"),
                                 SimpleNamespace(bot=fake))
         await drain()
-        check("I: single slide answers the query once", len(fake.calls) == 1)
+        check("H: no album when the grid fails", not fake.media_groups)
+        check("H: slide 1 upgraded inline",
+              len(fake.media_edits) == 1
+              and fake.media_edits[0][0].media == "https://cdn.example/0.jpg")
+        check("H: slide-1 edit keeps the deep-link button",
+              fake.media_edits[0][2] is not None)
+        cap = fake.media_edits[0][0].caption or ""
+        check("H: caption says how many slides", "4 اسلاید" in cap)
+        check("H: caption keeps the post text", "cap" in cap)
+        check("H: deep-link button kept", not fake.markup_edits)
+
+        # --- I) a single-item post never builds a grid
+        url = base + "i"
+        bot.GUEST_LAST.clear()
+        bot._guest_fetch = lambda u, n: work(1)
+        bot._compose_mosaic = fake_compose
+        before = calls["stills"]
+        fake = DeliverBot()
+        await bot._handle_guest(mk_update(f"@xdbot {url}"),
+                                SimpleNamespace(bot=fake))
+        await drain()
+        check("I: single slide does not build a grid",
+              calls["stills"] == before)
         check("I: single slide sends nothing", not fake.sent)
         check("I: single slide upgraded inline", len(fake.media_edits) == 1)
+        check("I: single slide edit keeps the button",
+              fake.media_edits[0][2] is not None)
         check("I: no slide-count notice on a single item",
               "اسلاید" not in (fake.media_edits[0][0].caption or ""))
 
-        # --- J) source guard: the guest path must never address a chat id
+        # --- J) source guards: no chat-addressed send, button never dropped
         src = open(bot.__file__, encoding="utf-8").read()
         deliver_src = src.split("async def _guest_deliver")[1].split(
             "async def _handle_guest")[0]
@@ -538,11 +551,18 @@ def test_guest_carousel_album():
               and "send_video(" not in deliver_src)
         check("J: _guest_deliver never targets a chat id",
               "send_message(" not in deliver_src)
+        edits = src.split("async def _guest_upgrade")[1].split(
+            "async def _guest_deliver")[0]
+        check("J: every inline media edit carries the button",
+              edits.count("reply_markup=reply_markup") >= 2)
 
     run(scenario())
 
     bot._guest_fetch = orig_fetch
     bot.GUEST_ALLOWED_IDS = orig_ids
+    bot._mosaic_stills = orig_stills
+    bot._compose_mosaic = orig_compose
+    bot.publish_public_file = orig_publish
     bot.GUEST_DELIVER = False
     bot.GUEST_INFLIGHT.clear()
     bot.FILE_CACHE.clear()

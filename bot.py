@@ -75,6 +75,7 @@ DOWNLOAD_DIR = os.environ.get("XD_DOWNLOAD_DIR", "/root/xd-downloader/downloads"
 TG_FILE_LIMIT = 50 * 1024 * 1024  # bot API hard limit for video upload
 DOC_LIMIT = 50 * 1024 * 1024      # same limit for document
 TG_ALBUM_LIMIT = 10               # Telegram max items per media group
+MOSAIC_MAX_SLIDES = 25             # slides stacked into one guest grid image
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -2105,6 +2106,150 @@ def schedule_public_cleanup(name: str | None, delay: int | None = None) -> None:
     threading.Thread(target=_rm, daemon=True).start()
 
 
+async def _guest_mosaic_deliver(ctx, inline_message_id: str | None, work: dict,
+                                reply_markup=None) -> bool:
+    """Replace the guest reply with ONE grid image holding every slide.
+
+    Telegram allows exactly one message per guest query and a guest chat id is
+    not addressable, so a real album is impossible here. The slides are stacked
+    into a single still grid instead — no GIF, no video, nothing animated —
+    and the deep-link button stays attached so the actual album can still be
+    fetched in the private chat.
+    """
+    if not inline_message_id:
+        return False
+    items = (work.get("items") or [])[:MOSAIC_MAX_SLIDES]
+    cap = work.get("caption") or None
+    tmpdir = tempfile.mkdtemp(prefix="xd_mosaic_")
+    pub_name = None
+    try:
+        stills = await asyncio.to_thread(_mosaic_stills, items, tmpdir)
+        if len(stills) < 2:
+            log.info("mosaic: only %d usable slide(s)", len(stills))
+            return False
+        out = os.path.join(tmpdir, "mosaic.jpg")
+        if not await asyncio.to_thread(_compose_mosaic, stills, out):
+            return False
+        pub_url, pub_name = await asyncio.to_thread(publish_public_file, out)
+        if not pub_url:
+            log.info("mosaic: could not publish the grid image")
+            return False
+        media = InputMediaPhoto(media=pub_url, caption=_link_safe_truncate(cap, 1024))
+        await ctx.bot.edit_message_media(
+            media, inline_message_id=inline_message_id,
+            reply_markup=reply_markup)
+        log.info("guest reply upgraded to a %d-slide mosaic", len(stills))
+        return True
+    except Exception as exc:  # noqa: BLE001 - fall back to slide 1
+        log.info("mosaic delivery failed: %s", exc)
+        return False
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        if pub_name:
+            schedule_public_cleanup(pub_name)
+
+
+def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
+    """Download every slide and reduce it to a plain JPEG still."""
+    stills = []
+    for i, it in enumerate(items):
+        url = it.get("url") or ""
+        if not url:
+            continue
+        headers = {"User-Agent": BROWSER_UA}
+        headers.update(it.get("headers") or {})
+        video = it.get("type") == "video"
+        src = os.path.join(tmpdir, f"{i:02d}" + (".mp4" if video else ".bin"))
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=60) as r, \
+                    open(src, "wb") as fh:
+                shutil.copyfileobj(r, fh)
+        except Exception as exc:  # noqa: BLE001 - one dead slide is fine
+            log.info("mosaic slide %d download failed: %s", i, exc)
+            continue
+        # A still frame of a video slide — a plain JPEG, never a GIF.
+        if video:
+            still = os.path.join(tmpdir, f"{i:02d}_still.jpg")
+            try:
+                r = subprocess.run(
+                    [FFMPEG, "-y", "-loglevel", "error", "-i", src,
+                     "-frames:v", "1", "-q:v", "3", still],
+                    capture_output=True, timeout=60)
+            except Exception as exc:  # noqa: BLE001
+                log.info("mosaic frame extract failed: %s", exc)
+                continue
+            if r.returncode == 0 and os.path.isfile(still):
+                stills.append(still)
+            continue
+        if _sniff_kind(src) != "photo":
+            # webp / anything else: re-encode to jpeg
+            still = os.path.join(tmpdir, f"{i:02d}_c.jpg")
+            try:
+                r = subprocess.run(
+                    [FFMPEG, "-y", "-loglevel", "error", "-i", src,
+                     "-q:v", "3", still],
+                    capture_output=True, timeout=60)
+            except Exception as exc:  # noqa: BLE001
+                log.info("mosaic convert failed: %s", exc)
+                continue
+            if r.returncode == 0 and os.path.isfile(still):
+                stills.append(still)
+            continue
+        stills.append(src)
+    return stills
+
+
+def _compose_mosaic(stills: list[str], out: str) -> bool:
+    """Tile the stills into one grid JPEG (empty cells are filled black)."""
+    n = len(stills)
+    if n < 2:
+        return False
+    cols = int(n ** 0.5)
+    while cols * cols < n:
+        cols += 1
+    rows = (n + cols - 1) // cols
+    cell = 512 if n <= 9 else (384 if n <= 16 else 320)
+    blank = os.path.join(os.path.dirname(out), "_cell.jpg")
+    try:
+        subprocess.run(
+            [FFMPEG, "-y", "-loglevel", "error", "-f", "lavfi",
+             "-i", f"color=c=0x111418:s={cell}x{cell}",
+             "-frames:v", "1", "-q:v", "3", blank],
+            capture_output=True, timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        log.info("mosaic blank cell failed: %s", exc)
+        return False
+    if not os.path.isfile(blank):
+        return False
+    inputs = list(stills) + [blank] * (cols * rows - n)
+    args = [FFMPEG, "-y", "-loglevel", "error"]
+    for p in inputs:
+        args += ["-i", p]
+    steps, chain = [], []
+    for i in range(len(inputs)):
+        steps.append(
+            f"[{i}:v]scale={cell}:{cell}:force_original_aspect_ratio=decrease,"
+            f"pad={cell}:{cell}:(ow-iw)/2:(oh-ih)/2:color=0x111418,setsar=1[v{i}]")
+        chain.append(f"[v{i}]")
+    fc = ";".join(steps)
+    fc += f";{''.join(chain)}concat=n={len(inputs)}:v=1:a=0[c]"
+    fc += f";[c]tile={cols}x{rows}:padding=4:color=0x111418[out]"
+    try:
+        r = subprocess.run(
+            args + ["-filter_complex", fc, "-map", "[out]",
+                    "-frames:v", "1", "-q:v", "3", out],
+            capture_output=True, timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        log.info("mosaic compose failed: %s", exc)
+        return False
+    if r.returncode != 0 or not os.path.isfile(out):
+        log.info("mosaic compose rc=%s err=%s", r.returncode,
+                 (r.stderr or b"")[:300])
+        return False
+    return True
+
+
 async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
                          reply_markup=None) -> None:
     """Turn the placeholder guest reply into the real media.
@@ -2139,7 +2284,8 @@ async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
         return
     try:
         await ctx.bot.edit_message_media(
-            media, inline_message_id=inline_message_id)
+            media, inline_message_id=inline_message_id,
+            reply_markup=reply_markup)
         log.info("guest reply upgraded in place (%s, by URL)", kind)
     except TelegramError as exc:
         log.info("guest inline URL upgrade failed: %s — trying public bridge", exc)
@@ -2226,7 +2372,8 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
             media = InputMediaDocument(media=pub_url, caption=cap)
 
         await ctx.bot.edit_message_media(
-            media, inline_message_id=inline_message_id)
+            media, inline_message_id=inline_message_id,
+            reply_markup=reply_markup)
         log.info("guest reply upgraded via public URL (%s)", kind)
 
     except TelegramError as exc:
@@ -2253,8 +2400,7 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
 
 async def _guest_deliver(ctx, url: str, note: str,
                          inline_message_id: str | None,
-                         reply_markup=None,
-                         query_id: str | None = None) -> None:
+                         reply_markup=None) -> None:
     """Background: resolve a public stream URL and upgrade the inline reply.
 
     This reply is the ONLY place guest content ever appears on its own.
@@ -2278,48 +2424,24 @@ async def _guest_deliver(ctx, url: str, note: str,
             await _guest_edit(ctx, inline_message_id, work["caption"],
                               reply_markup=reply_markup)
             return
-        # A carousel / multi-image post. Two hard constraints collide:
-        #   * `answerGuestQuery` is documented as ONE reply per query, and
-        #   * a guest chat id is NOT addressable with the normal Bot API (PTB:
-        #     the guest chat "may not coincide with other existing bot chats
-        #     sharing the same identifier" — sending to it lands in a
-        #     DIFFERENT real chat, which is exactly what happened once).
-        # So the only handle we have on that chat is this query. Try to spend
-        # it more than once: if Telegram accepts a second answer, every further
-        # slide becomes a real message in the chat that asked. If it refuses,
-        # we keep slide 1 plus an honest slide count and the deep-link button.
+        # A carousel / multi-image post. Telegram accepts exactly ONE answer
+        # per guest query (a second one is rejected: "query id is invalid")
+        # and a guest chat id is not addressable with the normal Bot API, so
+        # an album simply cannot be posted there. Every slide is therefore
+        # stacked into ONE still grid image in this very message — no GIF, no
+        # video, nothing animated — with the deep-link button kept attached so
+        # the real album can still be fetched in the private chat.
         items = work.get("items") or []
-        extra = 0
-        if len(items) > 1 and query_id:
-            for n, it in enumerate(items[1:1 + TG_ALBUM_LIMIT], start=2):
-                rid = "g" + secrets.token_hex(4)
-                try:
-                    if it.get("type") == "video":
-                        res = InlineQueryResultVideo(
-                            id=rid, title=f"slide {n}", video_url=it["url"],
-                            mime_type="video/mp4", thumbnail_url=it["url"])
-                    else:
-                        res = InlineQueryResultPhoto(
-                            id=rid, title=f"slide {n}", photo_url=it["url"],
-                            thumbnail_url=it["url"])
-                except Exception as exc:  # noqa: BLE001 - malformed result
-                    log.info("guest extra answer unusable at slide %d: %s",
-                             n, exc)
-                    break
-                try:
-                    await ctx.bot.answer_guest_query(query_id, res)
-                    extra += 1
-                except Exception as exc:  # noqa: BLE001 - single-use query
-                    log.info("guest extra answer rejected at slide %d: %s",
-                             n, exc)
-                    break
-            log.info("guest carousel: %d slides, %d extra answers accepted",
-                     len(items), extra)
-        if len(items) > 1 and extra < len(items) - 1:
-            notice = (f"📸 {len(items)} اسلاید — همه با دکمهٔ "
-                      f"«📥 دریافت در پیوی» ⬇️")
+        if len(items) > 1:
+            notice = (f"📸 {len(items)} اسلاید — تصویر موزاییکی؛ آلبوم کامل "
+                      f"با دکمهٔ «📥 دریافت در پیوی» زیر همین پیام ⬇️")
             work["caption"] = _link_safe_truncate(
                 notice + ("\n\n" + work["caption"] if work.get("caption") else ""))
+            if await _guest_mosaic_deliver(ctx, inline_message_id, work,
+                                           reply_markup):
+                return
+            log.info("guest carousel: %d slides, mosaic unavailable — "
+                     "showing slide 1 only", len(items))
         await _guest_upgrade(ctx, inline_message_id, work,
                              reply_markup=reply_markup)
     except Exception:
@@ -2337,60 +2459,15 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if msg is None or not msg.guest_query_id:
         return
     user = msg.from_user
-    # Diagnostic: a guest chat id is NOT guaranteed to be addressable with the
-    # normal Bot API, so record exactly what Telegram hands us for a mention —
-    # and whether that id is even writable with the normal methods. A
-    # sendChatAction only shows a transient "uploading" status; it posts
-    # nothing.
+    # One compact line: the guest chat id it handed us vs. who mentioned,
+    # because a guest chat id is NOT addressable with the normal Bot API.
     try:
-        log.info("guest update raw: %s",
-                 json.dumps(update.to_dict(), ensure_ascii=False,
-                            default=str)[:4000])
         c = msg.chat
-        log.info("guest chat: id=%s type=%s title=%r first_name=%r "
-                 "username=%r | from: id=%s name=%r | caller_chat=%s "
-                 "caller_user=%s",
+        log.info("guest chat: id=%s type=%s title=%r | from: id=%s",
                  c.id, c.type, getattr(c, "title", None),
-                 getattr(c, "first_name", None), getattr(c, "username", None),
-                 user.id, (user.full_name or user.username or ""),
-                 getattr(msg, "guest_bot_caller_chat", None),
-                 getattr(msg, "guest_bot_caller_user", None))
-        log.info("guest msg api_kwargs keys: %s",
-                 sorted(getattr(msg, "api_kwargs", {}) or {}))
-        # The summoning CHAT (the group) may ride along as
-        # guest_bot_caller_chat on the message — that id, unlike msg.chat.id,
-        # may be the real address. Probe it the same harmless way.
-        for cand in (getattr(msg, "guest_bot_caller_chat", None),
-                     getattr(getattr(msg, "reply_to_message", None),
-                             "guest_bot_caller_chat", None)):
-            if cand is None or getattr(cand, "id", None) in (None, msg.chat.id):
-                continue
-            log.info("guest caller_chat: id=%s type=%s title=%r username=%r",
-                     cand.id, cand.type, getattr(cand, "title", None),
-                     getattr(cand, "username", None))
-            try:
-                await ctx.bot.send_chat_action(cand.id, ChatAction.UPLOAD_PHOTO)
-                log.info("guest caller probe: sendChatAction OK for %s",
-                         cand.id)
-            except Exception as exc:  # noqa: BLE001 - probe must never break
-                log.info("guest caller probe: sendChatAction FAILED for %s: %s",
-                         cand.id, exc)
+                 (msg.from_user.id if msg.from_user else None))
     except Exception as exc:  # pragma: no cover - logging must never break
-        log.info("guest update raw unavailable: %s", exc)
-    try:
-        await ctx.bot.send_chat_action(msg.chat.id, ChatAction.UPLOAD_PHOTO)
-        log.info("guest chat probe: sendChatAction OK for %s", msg.chat.id)
-    except Exception as exc:  # noqa: BLE001 - a probe must never break flow
-        log.info("guest chat probe: sendChatAction FAILED for %s: %s",
-                 msg.chat.id, exc)
-    try:
-        ch = await ctx.bot.get_chat(msg.chat.id)
-        log.info("guest chat probe: getChat type=%s title=%r username=%r",
-                 ch.type, getattr(ch, "title", None),
-                 getattr(ch, "username", None))
-    except Exception as exc:  # noqa: BLE001 - a probe must never break flow
-        log.info("guest chat probe: getChat FAILED for %s: %s",
-                 msg.chat.id, exc)
+        log.info("guest chat info unavailable: %s", exc)
     if user is None or user.is_bot:
         return
     if msg.chat.type not in ("private", "group", "supergroup"):
@@ -2469,8 +2546,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     _spawn(_guest_deliver(ctx, url, note,
                           getattr(sent, "inline_message_id", None),
-                          reply_markup,
-                          query_id=msg.guest_query_id))
+                          reply_markup))
 
 
 async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
