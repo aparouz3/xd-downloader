@@ -1085,10 +1085,55 @@ def test_start_gate_for_strangers():
     check("stranger start points at the admin", "مدیر" in captured[0])
 
 
+def test_x_video_duration_integer():
+    """fxtwitter hands over a FLOAT duration -> Telegram replied 400.
+
+    "Can't parse inputmedia: field "duration" must be a valid number" killed
+    every X-video delivery (inline upgrade and public bridge alike). The
+    duration/width/height sent to Telegram must be plain integers.
+    """
+    check("_media_int coerces a float", bot._media_int(7.105) == 7)
+    check("_media_int passes an int", bot._media_int(12) == 12)
+    check("_media_int coerces a numeric string", bot._media_int("7.105") == 7)
+    check("_media_int omits zero", bot._media_int(0) is None)
+    check("_media_int omits None", bot._media_int(None) is None)
+    check("_media_int omits junk", bot._media_int("n/a") is None)
+
+    async def scenario():
+        fake = DeliverBot()
+        work = {"kind": "video",
+                "url": "https://video.twimg.com/amplify_video/1/vid/avc1/x.mp4",
+                "source_url": "https://x.com/u/status/2128579278413451328",
+                "width": 1280, "height": 592, "duration": 7.105,
+                "caption": "cap"}
+        await bot._guest_upgrade(SimpleNamespace(bot=fake), "im1", work,
+                                 reply_markup="MARKUP")
+        check("X video reply upgraded", len(fake.media_edits) == 1)
+        m, imid, markup = fake.media_edits[0]
+        check("payload duration is an int",
+              type(m.to_dict().get("duration")) is int)
+        check("payload width is an int", type(m.to_dict().get("width")) is int)
+        check("payload height is an int",
+              type(m.to_dict().get("height")) is int)
+        check("duration keeps its value", m.to_dict()["duration"] == 7)
+        check("zero dimensions are omitted, not sent as 0",
+              bot._media_int(0) is None)
+        check("the deep-link button survives", markup == "MARKUP")
+        # unknown/absent duration must not appear in the payload at all
+        work2 = dict(work, duration=None, width=None, height=None)
+        fake2 = DeliverBot()
+        await bot._guest_upgrade(SimpleNamespace(bot=fake2), "im2", work2)
+        d = fake2.media_edits[0][0].to_dict()
+        check("absent duration stays absent",
+              "duration" not in d and "width" not in d and "height" not in d)
+
+    run(scenario())
+
+
 for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
-           test_guest_carousel_album,
+           test_guest_carousel_album, test_x_video_duration_integer,
            test_multi_user, test_panel, test_media_posts, test_app_wiring,
            test_start_redeem, test_start_gate_for_strangers]:
     print("\n--", fn.__name__)

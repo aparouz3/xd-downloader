@@ -478,6 +478,18 @@ def author_line(name: str) -> str:
     return AUTHOR_LINE_TMPL.format(name=name.strip()) if name and name.strip() else ""
 
 
+def _media_int(value) -> int | None:
+    """Telegram wants width/height/duration as INTEGERS and rejects floats
+    ("field duration must be a valid number"). fxtwitter reports an X video's
+    duration as a float (e.g. 7.105), which broke every X-video delivery.
+    Zero/absent stays omitted, exactly as the old `or None` did.
+    """
+    try:
+        return int(float(value)) or None
+    except (TypeError, ValueError):
+        return None
+
+
 def _link_safe_truncate(text: str, limit: int = 1024) -> str:
     """Trim to [limit] chars WITHOUT cutting a URL mid-way.
 
@@ -2287,9 +2299,9 @@ async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
     if kind == "video":
         media = InputMediaVideo(
             media=url, caption=cap,
-            width=work.get("width") or None,
-            height=work.get("height") or None,
-            duration=work.get("duration") or None,
+            width=_media_int(work.get("width")),
+            height=_media_int(work.get("height")),
+            duration=_media_int(work.get("duration")),
             supports_streaming=True)
     elif kind == "photo":
         media = InputMediaPhoto(media=url, caption=cap)
@@ -2373,9 +2385,9 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
         if kind == "video":
             media = InputMediaVideo(
                 media=pub_url, caption=cap,
-                width=work.get("width") or None,
-                height=work.get("height") or None,
-                duration=work.get("duration") or None,
+                width=_media_int(work.get("width")),
+                height=_media_int(work.get("height")),
+                duration=_media_int(work.get("duration")),
                 supports_streaming=True)
         elif kind == "photo":
             media = InputMediaPhoto(media=pub_url, caption=cap)
