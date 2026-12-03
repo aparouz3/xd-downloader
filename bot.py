@@ -2174,8 +2174,8 @@ def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
             try:
                 r = subprocess.run(
                     [FFMPEG, "-y", "-loglevel", "error",
-                     "-filter_threads", "1", "-threads", "1",
-                     "-i", src,
+                     "-filter_threads", "1",
+                     "-i", src, "-threads", "1",
                      "-frames:v", "1", "-q:v", "3", still],
                     capture_output=True, timeout=60)
             except Exception as exc:  # noqa: BLE001
@@ -2190,8 +2190,8 @@ def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
             try:
                 r = subprocess.run(
                     [FFMPEG, "-y", "-loglevel", "error",
-                     "-filter_threads", "1", "-threads", "1",
-                     "-i", src, "-q:v", "3", still],
+                     "-filter_threads", "1",
+                     "-i", src, "-threads", "1", "-q:v", "3", still],
                     capture_output=True, timeout=60)
             except Exception as exc:  # noqa: BLE001
                 log.info("mosaic convert failed: %s", exc)
@@ -2220,10 +2220,10 @@ def _compose_mosaic(stills: list[str], out: str) -> bool:
     try:
         subprocess.run(
             [FFMPEG, "-y", "-loglevel", "error",
-             "-filter_threads", "1", "-threads", "1",
+             "-filter_threads", "1",
              "-f", "lavfi",
              "-i", f"color=c=0x111418:s={cell}x{cell}",
-             "-frames:v", "1", "-q:v", "3", blank],
+             "-threads", "1", "-frames:v", "1", "-q:v", "3", blank],
             capture_output=True, timeout=60)
     except Exception as exc:  # noqa: BLE001
         log.info("mosaic blank cell failed: %s", exc)
@@ -2231,8 +2231,8 @@ def _compose_mosaic(stills: list[str], out: str) -> bool:
     if not os.path.isfile(blank):
         return False
     inputs = list(stills) + [blank] * (cols * rows - n)
-    args = [FFMPEG, "-y", "-loglevel", "error",
-            "-filter_threads", "1", "-threads", "1"]
+    args = [FFMPEG, "-y", "-loglevel", "error", "-filter_threads", "1",
+            "-filter_complex_threads", "1"]
     for p in inputs:
         args += ["-i", p]
     steps, chain = [], []
@@ -2247,6 +2247,10 @@ def _compose_mosaic(stills: list[str], out: str) -> bool:
     try:
         r = subprocess.run(
             args + ["-filter_complex", fc, "-map", "[out]",
+                    # -threads must sit here (output side): as an input option
+                    # it does nothing and the mjpeg encoder then fails to
+                    # spawn worker threads on this host.
+                    "-threads", "1",
                     "-frames:v", "1", "-q:v", "3", out],
             capture_output=True, timeout=180)
     except Exception as exc:  # noqa: BLE001
