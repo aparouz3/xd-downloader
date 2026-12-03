@@ -421,12 +421,16 @@ def test_guest_delivery():
 
 
 def test_guest_carousel_album():
-    """A multi-slide post must arrive as an album — in the chat that asked.
+    """A multi-slide post can only ever show ONE message — and that is fine.
 
-    answerGuestQuery can only build ONE message, so before this the other
-    slides were simply invisible. The album now goes to exactly one place:
-    the chat where the bot was mentioned. Everything else is unchanged —
-    no admin chat, no other chat, and single-item posts still send nothing.
+    `answerGuestQuery` builds exactly one message, and a guest chat id is NOT
+    addressable with the normal Bot API (PTB: the guest chat "may not coincide
+    with other existing bot chats sharing the same identifier" — sending to it
+    landed in a DIFFERENT real chat once, so the album vanished and the inline
+    slide disappeared with it). So the reply must NEVER push an album
+    anywhere: it upgrades in place with slide 1, spells out the slide count,
+    and keeps the deep-link button that fetches the full set in the private
+    chat. Single-item posts stay exactly as they were.
     """
     bot.GUEST_LAST.clear()
     bot.FILE_CACHE.clear()
@@ -444,16 +448,12 @@ def test_guest_carousel_album():
                           for i in range(n)],
                 "caption": caption}
 
-    class NoAlbumBot(DeliverBot):
-        async def send_media_group(self, chat_id, media, **kw):
-            raise Forbidden("Forbidden: bot can't send messages to this chat")
-
     async def drain():
         for t in list(bot._GUEST_TASKS):
             await t
 
     async def scenario():
-        # --- G) 3 slides: album goes to the mentioning chat and nowhere else
+        # --- G) 3 slides: nothing is sent to ANY chat; slide 1 inline
         url = base + "g"
         bot.GUEST_LAST.clear()
         bot.GUEST_ALLOWED_IDS = {777, bot.ALLOWED_USER_ID}
@@ -463,44 +463,37 @@ def test_guest_carousel_album():
                                 SimpleNamespace(bot=fake))
         await drain()
         check("G: one guest reply", len(fake.calls) == 1)
-        check("G: album posted in the chat that mentioned",
-              [c for c, _ in fake.sent] == [777])
+        check("G: no album pushed anywhere", not fake.media_groups)
+        check("G: nothing sent to any chat (mention or not)", not fake.sent)
         check("G: admin chat never targeted",
               not any(c == bot.ALLOWED_USER_ID for c, _ in fake.sent))
-        check("G: exactly one album", len(fake.media_groups) == 1)
-        if fake.media_groups:
-            media = fake.media_groups[0][1]
-            check("G: all 3 slides in the group", len(media) == 3)
-            check("G: caption on the first slide only",
-                  media[0].caption == "post text"
-                  and all(m.caption is None for m in media[1:]))
-            check("G: every slide is a photo of the post",
-                  all(type(m).__name__ == "InputMediaPhoto" for m in media))
-        check("G: inline reply announces the count",
-              any("3 اسلاید" in t for t, _ in fake.text_edits))
-        check("G: inline reply not replaced by a single photo",
-              not fake.media_edits)
+        check("G: slide 1 upgraded inline", len(fake.media_edits) == 1
+              and fake.media_edits[0][0].media == "https://cdn.example/0.jpg")
+        cap = fake.media_edits[0][0].caption or ""
+        check("G: caption announces the slide count", "3 اسلاید" in cap)
+        check("G: caption points at the deep-link button", "پیوی" in cap)
+        check("G: caption keeps the post text", "post text" in cap)
         check("G: deep-link button kept as fallback", not fake.markup_edits)
         bot.GUEST_ALLOWED_IDS = orig_ids
 
-        # --- H) Telegram refuses the album -> first slide + count + button
+        # --- H) a bigger carousel behaves identically
         url = base + "h"
         bot.GUEST_LAST.clear()
         bot._guest_fetch = lambda u, n: work(4, caption="cap")
-        fake = NoAlbumBot()
+        fake = DeliverBot()
         await bot._handle_guest(mk_update(f"@xdbot {url}"),
-                                 SimpleNamespace(bot=fake))
+                                SimpleNamespace(bot=fake))
         await drain()
-        check("H: nothing sent when Telegram refuses", not fake.sent)
-        check("H: inline reply falls back to the first slide",
+        check("H: still no album", not fake.media_groups and not fake.sent)
+        check("H: slide 1 upgraded inline",
               len(fake.media_edits) == 1
               and fake.media_edits[0][0].media == "https://cdn.example/0.jpg")
         cap = fake.media_edits[0][0].caption or ""
-        check("H: fallback caption says how many slides", "4 اسلاید" in cap)
-        check("H: fallback caption keeps the post text", "cap" in cap)
+        check("H: caption says how many slides", "4 اسلاید" in cap)
+        check("H: caption keeps the post text", "cap" in cap)
         check("H: deep-link button kept", not fake.markup_edits)
 
-        # --- I) a single-item post is never pushed as an album
+        # --- I) a single-item post is untouched (no count notice)
         url = base + "i"
         bot.GUEST_LAST.clear()
         bot._guest_fetch = lambda u, n: work(1)
@@ -510,22 +503,18 @@ def test_guest_carousel_album():
         await drain()
         check("I: single slide sends nothing", not fake.sent)
         check("I: single slide upgraded inline", len(fake.media_edits) == 1)
+        check("I: no slide-count notice on a single item",
+              "اسلاید" not in (fake.media_edits[0][0].caption or ""))
 
-        # --- J) the helper itself: chunks at 10 and reports what landed
-        fake = DeliverBot()
-        items = [{"type": "photo", "url": f"https://cdn.example/{i}.jpg"}
-                 for i in range(25)]
-        got = await bot._guest_send_album(SimpleNamespace(bot=fake), 42,
-                                           items, "T")
-        check("J: 25 slides delivered", got == 25)
-        check("J: chunked 10/10/5",
-              [len(m) for _, m in fake.media_groups] == [10, 10, 5])
-        check("J: caption on the very first slide only",
-              [m[0].caption for _, m in fake.media_groups]
-              == ["T", None, None])
-        check("J: empty item list delivers nothing",
-              await bot._guest_send_album(SimpleNamespace(bot=fake), 42, [],
-                                          None) == 0)
+        # --- J) source guard: the guest path must never address a chat id
+        src = open(bot.__file__, encoding="utf-8").read()
+        deliver_src = src.split("async def _guest_deliver")[1].split(
+            "async def _handle_guest")[0]
+        check("J: _guest_deliver never calls send_media_group",
+              "send_media_group" not in deliver_src)
+        check("J: _guest_deliver never calls send_photo/video",
+              "send_photo(" not in deliver_src
+              and "send_video(" not in deliver_src)
 
     run(scenario())
 

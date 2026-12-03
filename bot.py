@@ -1937,47 +1937,6 @@ async def _guest_edit(ctx, inline_message_id: str | None, text: str,
         log.info("guest reply edit skipped: %s", exc)
 
 
-async def _guest_send_album(ctx, chat_id, items: list[dict],
-                            caption: str | None) -> int:
-    """Deliver a multi-slide post as a real album IN THE CHAT THAT ASKED.
-
-    `answerGuestQuery` can create exactly ONE message, so a carousel can never
-    be rendered inside the guest reply itself — that is why only the first
-    slide used to show up. The album is therefore posted as a separate media
-    group, and it is posted to one single place: the chat where the bot was
-    mentioned. It is never sent to the admin's private chat, never to the
-    guest's private chat, never to any other chat.
-
-    Single-photo / single-video posts are untouched: they still send nothing
-    and are upgraded in place. Items are passed to Telegram as public URLs
-    (no download, no disk, no quota), and the deep-link button is kept as the
-    fallback. Returns how many slides actually got through.
-    """
-    if not items or chat_id is None:
-        return 0
-    cap = _link_safe_truncate(caption, 1024) if caption else None
-    delivered = 0
-    for start in range(0, len(items), TG_ALBUM_LIMIT):
-        chunk = items[start:start + TG_ALBUM_LIMIT]
-        media = []
-        for i, it in enumerate(chunk):
-            part = cap if (start == 0 and i == 0) else None
-            if it.get("type") == "video":
-                media.append(InputMediaVideo(media=it["url"], caption=part,
-                                              supports_streaming=True))
-            else:
-                media.append(InputMediaPhoto(media=it["url"], caption=part))
-        try:
-            await ctx.bot.send_media_group(chat_id, media)
-        except TelegramError as exc:
-            # Telegram refused to fetch these URLs (or the bot lost write
-            # access): stop, and let the caller fall back to the first slide.
-            log.info("guest album not delivered to %s: %s", chat_id, exc)
-            break
-        delivered += len(chunk)
-    return delivered
-
-
 def _url_content_length(url: str) -> int | None:
     """Best-effort Content-Length of a remote stream (HEAD). None = unknown."""
     try:
@@ -2040,7 +1999,8 @@ def _guest_fetch(url: str, note: str) -> dict:
         return {"kind": "text", "caption": _link_safe_truncate(body, 4000)}
 
     # YouTube community post: every image travels with the result so the
-    # caller can post the post as a real album (see _guest_send_album).
+    # reply can announce the slide count (the full set is fetched on the
+    # deep-link path in the private chat).
     ytp = YT_POST_RE.search(url or "")
     if ytp:
         images, body, author = fetch_yt_post(ytp.group(1))
@@ -2051,9 +2011,9 @@ def _guest_fetch(url: str, note: str) -> dict:
                     "caption": _link_safe_truncate(own or body)}
         return {"error": "عکسی در این پست پیدا نکردم — روی دکمه بزن."}
 
-    # Instagram /p/ post: every slide travels with the result so the caller can
-    # post the carousel as an album; the first one stays behind as the
-    # in-place fallback for when the album could not be sent.
+    # Instagram /p/ post: every slide travels with the result so the reply can
+    # announce the slide count; the first one is what gets shown inline (an
+    # answerGuestQuery reply can hold exactly one media item).
     igp = IG_POST_RE.search(url or "")
     if igp:
         items, body, author = fetch_ig_items(url)
@@ -2293,17 +2253,12 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
 
 async def _guest_deliver(ctx, url: str, note: str,
                          inline_message_id: str | None,
-                         reply_markup=None,
-                         chat_id: int | None = None) -> None:
+                         reply_markup=None) -> None:
     """Background: resolve a public stream URL and upgrade the inline reply.
 
-    This reply is the ONLY place guest content ever appears on its own.
-    Nothing is sent to any other chat — not the admin's, not the guest's.
-    When no direct URL can be resolved, the deep-link button simply stays on
-    the reply.
-
-    `chat_id` is the ONE chat that may additionally receive a multi-slide
-    album (see _guest_send_album): the chat where the bot was mentioned.
+    This reply is the ONLY place guest content ever appears. Nothing is sent
+    to any private chat — not the admin's, not the guest's. When no direct
+    URL can be resolved, the deep-link button simply stays on the reply.
     """
     key = cache_key(url)
     GUEST_INFLIGHT.add(key)
@@ -2321,30 +2276,21 @@ async def _guest_deliver(ctx, url: str, note: str,
             await _guest_edit(ctx, inline_message_id, work["caption"],
                               reply_markup=reply_markup)
             return
-        # A carousel / multi-image post: post the WHOLE set as an album.
-        # answerGuestQuery can only ever make one message, so this is the only
-        # way the other slides can appear at all.
+        # A carousel / multi-image post: `answerGuestQuery` can build exactly
+        # ONE message and a guest chat id is NOT addressable with the normal
+        # Bot API (PTB: the guest chat "may not coincide with other existing
+        # bot chats sharing the same identifier" — sending to it lands in a
+        # DIFFERENT real chat, which is exactly what happened once). So the
+        # reply carries slide 1 plus an honest slide count, and the deep-link
+        # button below it is what fetches the full album in the private chat.
         items = work.get("items") or []
-        if chat_id is not None and len(items) > 1:
-            done = await _guest_send_album(ctx, chat_id, items,
-                                            work.get("caption"))
-            if done:
-                await _guest_edit(
-                    ctx, inline_message_id,
-                    f"📸 {len(items)} اسلاید آماده شد — پایین ⬇️",
-                    reply_markup=reply_markup)
-                log.info("guest album delivered (%d/%d) to chat %s",
-                         done, len(items), chat_id)
-                return
-            # Telegram refused the album. Fall through and show the first
-            # slide here, with the count spelled out so the button that gets
-            # the rest is discoverable.
-            notice = (f"📸 {len(items)} اسلاید — بقیه روی دکمهٔ "
+        if len(items) > 1:
+            notice = (f"📸 {len(items)} اسلاید — همه با دکمهٔ "
                       f"«📥 دریافت در پیوی» ⬇️")
             work["caption"] = _link_safe_truncate(
                 notice + ("\n\n" + work["caption"] if work.get("caption") else ""))
-            log.info("guest album NOT delivered to %s — first slide only",
-                     chat_id)
+            log.info("guest carousel: %d slides, single inline message only",
+                     len(items))
         await _guest_upgrade(ctx, inline_message_id, work,
                              reply_markup=reply_markup)
     except Exception:
@@ -2440,7 +2386,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     _spawn(_guest_deliver(ctx, url, note,
                           getattr(sent, "inline_message_id", None),
-                          reply_markup, msg.chat.id))
+                          reply_markup))
 
 
 async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
