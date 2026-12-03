@@ -1004,25 +1004,38 @@ def fetch_ig_items(url: str) -> tuple[list[dict], str, str]:
         audio_url = None
         if link and e.get("ext") in ("mp4", "webm", "m4v", "mov"):
             kind = "video"
-            # yt-dlp lists carousel video slides as video-only DASH; prefer
-            # H.264 (best Telegram compatibility) and keep the separate audio
-            # track so we can mux it back with ffmpeg.
+            # yt-dlp lists Instagram carousel slides as DASH video-only, but
+            # the numeric "progressive" formats are H.264 (and usually carry
+            # AAC audio) — the only variant every Telegram client plays.
             formats = e.get("formats") or []
-            videos = [f for f in formats
-                      if f.get("url") and f.get("vcodec") not in (None, "none")]
-            if videos:
-                avc = [f for f in videos
-                       if (f.get("vcodec") or "").startswith("avc1")]
-                pool = avc or videos
-                best = max(pool, key=lambda f: (
-                    f.get("height") or 0, f.get("tbr") or 0))
+            progressive = [
+                f for f in formats
+                if f.get("url")
+                and not str(f.get("format_id") or "").startswith("dash")
+                and f.get("vcodec") in (None, "none")
+                and f.get("acodec") in (None, "none")]
+            if progressive:
+                best = max(progressive, key=lambda f: (
+                    f.get("filesize") or f.get("filesize_approx") or 0))
                 link = best["url"]
                 headers = best.get("http_headers") or headers
-            audios = [f for f in formats
-                      if f.get("url") and f.get("acodec") not in (None, "none")]
-            if audios:
-                best_a = max(audios, key=lambda f: f.get("tbr") or 0)
-                audio_url = best_a["url"]
+            else:
+                videos = [f for f in formats
+                          if f.get("url") and f.get("vcodec") not in (None, "none")]
+                if videos:
+                    avc = [f for f in videos
+                           if (f.get("vcodec") or "").startswith("avc1")]
+                    pool = avc or videos
+                    best = max(pool, key=lambda f: (
+                        f.get("height") or 0, f.get("tbr") or 0))
+                    link = best["url"]
+                    headers = best.get("http_headers") or headers
+                # Video-only DASH: keep the separate audio track for muxing.
+                audios = [f for f in formats
+                          if f.get("url") and f.get("acodec") not in (None, "none")]
+                if audios:
+                    best_a = max(audios, key=lambda f: f.get("tbr") or 0)
+                    audio_url = best_a["url"]
         if not kind:
             link = e.get("thumbnail")
             if not link:

@@ -744,6 +744,28 @@ def test_media_posts():
           items[1].get("audio_url") == "https://cdn.example/a.m4a")
     check("IG caption from the post", cap == "carousel cap" and author == "Creator")
 
+    fake_prog = {
+        "_type": "playlist", "description": "p", "uploader": "C",
+        "entries": [{
+            "id": "v", "ext": "mp4", "url": "https://cdn.example/fallback.mp4",
+            "formats": [
+                {"format_id": "0", "url": "https://cdn.example/prog.mp4",
+                 "vcodec": None, "acodec": None},
+                {"format_id": "dash-1", "url": "https://cdn.example/dash.mp4",
+                 "vcodec": "vp09", "height": 1350, "tbr": 1000},
+                {"format_id": "dash-a", "url": "https://cdn.example/a.m4a",
+                 "vcodec": "none", "acodec": "mp4a.40.5", "tbr": 7},
+            ]}]}
+    bot._ytdlp_json = lambda u: fake_prog
+    try:
+        prog_items, _, _ = bot.fetch_ig_items("https://instagram.com/p/X/")
+    finally:
+        bot._ytdlp_json = orig_json
+    check("IG prefers progressive H.264+AAC",
+          prog_items[0]["url"] == "https://cdn.example/prog.mp4")
+    check("IG progressive needs no extra audio mux",
+          "audio_url" not in prog_items[0])
+
     # --- YouTube community post (fake post page) ------------------------
     post = {
         "backstagePostRenderer": {
