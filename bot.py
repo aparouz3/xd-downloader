@@ -2321,7 +2321,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         await ctx.bot.send_chat_action(msg.chat.id, ChatAction.UPLOAD_PHOTO)
         log.info("guest chat probe: sendChatAction OK for %s", msg.chat.id)
-    except TelegramError as exc:
+    except Exception as exc:  # noqa: BLE001 - a probe must never break flow
         log.info("guest chat probe: sendChatAction FAILED for %s: %s",
                  msg.chat.id, exc)
     try:
@@ -2329,7 +2329,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         log.info("guest chat probe: getChat type=%s title=%r username=%r",
                  ch.type, getattr(ch, "title", None),
                  getattr(ch, "username", None))
-    except TelegramError as exc:
+    except Exception as exc:  # noqa: BLE001 - a probe must never break flow
         log.info("guest chat probe: getChat FAILED for %s: %s",
                  msg.chat.id, exc)
     user = msg.from_user
