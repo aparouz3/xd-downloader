@@ -2308,13 +2308,30 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if msg is None or not msg.guest_query_id:
         return
     # Diagnostic: a guest chat id is NOT guaranteed to be addressable with the
-    # normal Bot API, so record exactly what Telegram hands us for a mention.
+    # normal Bot API, so record exactly what Telegram hands us for a mention —
+    # and whether that id is even writable with the normal methods. A
+    # sendChatAction only shows a transient "uploading" status; it posts
+    # nothing.
     try:
         log.info("guest update raw: %s",
                  json.dumps(update.to_dict(), ensure_ascii=False,
                             default=str)[:900])
     except Exception as exc:  # pragma: no cover - logging must never break
         log.info("guest update raw unavailable: %s", exc)
+    try:
+        await ctx.bot.send_chat_action(msg.chat.id, ChatAction.UPLOAD_PHOTO)
+        log.info("guest chat probe: sendChatAction OK for %s", msg.chat.id)
+    except TelegramError as exc:
+        log.info("guest chat probe: sendChatAction FAILED for %s: %s",
+                 msg.chat.id, exc)
+    try:
+        ch = await ctx.bot.get_chat(msg.chat.id)
+        log.info("guest chat probe: getChat type=%s title=%r username=%r",
+                 ch.type, getattr(ch, "title", None),
+                 getattr(ch, "username", None))
+    except TelegramError as exc:
+        log.info("guest chat probe: getChat FAILED for %s: %s",
+                 msg.chat.id, exc)
     user = msg.from_user
     if user is None or user.is_bot:
         return
