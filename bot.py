@@ -2173,7 +2173,9 @@ def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
             still = os.path.join(tmpdir, f"{i:02d}_still.jpg")
             try:
                 r = subprocess.run(
-                    [FFMPEG, "-y", "-loglevel", "error", "-i", src,
+                    [FFMPEG, "-y", "-loglevel", "error",
+                     "-filter_threads", "1", "-threads", "1",
+                     "-i", src,
                      "-frames:v", "1", "-q:v", "3", still],
                     capture_output=True, timeout=60)
             except Exception as exc:  # noqa: BLE001
@@ -2187,8 +2189,9 @@ def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
             still = os.path.join(tmpdir, f"{i:02d}_c.jpg")
             try:
                 r = subprocess.run(
-                    [FFMPEG, "-y", "-loglevel", "error", "-i", src,
-                     "-q:v", "3", still],
+                    [FFMPEG, "-y", "-loglevel", "error",
+                     "-filter_threads", "1", "-threads", "1",
+                     "-i", src, "-q:v", "3", still],
                     capture_output=True, timeout=60)
             except Exception as exc:  # noqa: BLE001
                 log.info("mosaic convert failed: %s", exc)
@@ -2211,9 +2214,14 @@ def _compose_mosaic(stills: list[str], out: str) -> bool:
     rows = (n + cols - 1) // cols
     cell = 512 if n <= 9 else (384 if n <= 16 else 320)
     blank = os.path.join(os.path.dirname(out), "_cell.jpg")
+    # -filter_threads/-threads 1: this host refuses to spawn ffmpeg worker
+    # threads (encoder init fails with EAGAIN), which silently produced no
+    # output file at all.
     try:
         subprocess.run(
-            [FFMPEG, "-y", "-loglevel", "error", "-f", "lavfi",
+            [FFMPEG, "-y", "-loglevel", "error",
+             "-filter_threads", "1", "-threads", "1",
+             "-f", "lavfi",
              "-i", f"color=c=0x111418:s={cell}x{cell}",
              "-frames:v", "1", "-q:v", "3", blank],
             capture_output=True, timeout=60)
@@ -2223,7 +2231,8 @@ def _compose_mosaic(stills: list[str], out: str) -> bool:
     if not os.path.isfile(blank):
         return False
     inputs = list(stills) + [blank] * (cols * rows - n)
-    args = [FFMPEG, "-y", "-loglevel", "error"]
+    args = [FFMPEG, "-y", "-loglevel", "error",
+            "-filter_threads", "1", "-threads", "1"]
     for p in inputs:
         args += ["-i", p]
     steps, chain = [], []
