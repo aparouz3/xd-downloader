@@ -2315,7 +2315,18 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         log.info("guest update raw: %s",
                  json.dumps(update.to_dict(), ensure_ascii=False,
-                            default=str)[:900])
+                            default=str)[:4000])
+        c = msg.chat
+        log.info("guest chat: id=%s type=%s title=%r first_name=%r "
+                 "username=%r | from: id=%s name=%r | caller_chat=%s "
+                 "caller_user=%s",
+                 c.id, c.type, getattr(c, "title", None),
+                 getattr(c, "first_name", None), getattr(c, "username", None),
+                 user.id, (user.full_name or user.username or ""),
+                 getattr(msg, "guest_bot_caller_chat", None),
+                 getattr(msg, "guest_bot_caller_user", None))
+        log.info("guest msg api_kwargs keys: %s",
+                 sorted(getattr(msg, "api_kwargs", {}) or {}))
     except Exception as exc:  # pragma: no cover - logging must never break
         log.info("guest update raw unavailable: %s", exc)
     try:
