@@ -2307,6 +2307,14 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.guest_message
     if msg is None or not msg.guest_query_id:
         return
+    # Diagnostic: a guest chat id is NOT guaranteed to be addressable with the
+    # normal Bot API, so record exactly what Telegram hands us for a mention.
+    try:
+        log.info("guest update raw: %s",
+                 json.dumps(update.to_dict(), ensure_ascii=False,
+                            default=str)[:900])
+    except Exception as exc:  # pragma: no cover - logging must never break
+        log.info("guest update raw unavailable: %s", exc)
     user = msg.from_user
     if user is None or user.is_bot:
         return
