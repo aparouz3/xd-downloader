@@ -22,7 +22,7 @@
 |---|---|
 | 🎬 **Quality picker** | 480p / 720p / 1080p / Best, or a one-tap **⚡ Quick** mode that just delivers. |
 | 🖼️ **X photo albums** | Multi-photo posts arrive as one Telegram album — no quality prompt. |
-| 📸 **Instagram & YouTube posts** | Instagram `/p/` carousels and YouTube community posts with multiple images arrive as photo albums. |
+| 📸 **Instagram & YouTube posts** | Instagram `/p/` carousels and YouTube community posts with multiple images arrive as photo albums — including when the bot is only `@`-mentioned. |
 | 🎙️ **`/mp3`** | Prefix any link with `/mp3` to extract audio only. |
 | 📸 **`/dp`** | Instagram profile-picture downloader. |
 | 📝 **Captions & threads** | Post text, author signature and full self-reply chains are preserved. |
@@ -63,12 +63,20 @@ delivers a `guest_message` update and the bot answers **exactly once** via
 3. **Auto-upgrade** → in the background the bot resolves a *public stream URL*
    (`video.twimg.com` / `pbs.twimg.com` for X, `yt-dlp -g` elsewhere) and edits the
    very same inline message into the real video or photo with `editMessageMedia`.
+4. **Multi-slide posts** → `answerGuestQuery` can build exactly **one** message, so a
+   carousel can never be rendered inside the reply — that is why only the first slide
+   used to show up. The whole set is posted instead as a media group **into the chat
+   where the bot was mentioned** (`_guest_send_album`, public URLs, no download), and
+   the inline reply becomes a `📸 N اسلاید آماده شد — پایین ⬇️` header. If Telegram
+   refuses the album, it falls back to slide 1 with the slide count spelled out.
 
-> **Privacy by design:** guest content is **never** uploaded into any private chat —
-> not the admin's, not the guest's. Telegram fetches the public URL itself, so the
-> only place a guest result ever appears is the chat it was requested in. The
-> deep-link button stays on the message as a manual fallback (full albums, expired
-> or geo-blocked streams, files over the bot upload limit).
+> **Privacy by design:** guest content is **never** pushed into a chat that did not ask
+> for it — not the admin's, never a third party's. A single guest result appears only in
+> the chat that requested it (Telegram fetches the public URL itself). The multi-slide
+> album above is the one deliberate exception: it has exactly **one** destination, the
+> chat that mentioned the bot, because an inline reply can hold only one media item.
+> The deep-link button stays on the message as a manual fallback (expired or
+> geo-blocked streams, files over the bot upload limit).
 
 ## Admin panel — multi-user access
 
@@ -259,7 +267,7 @@ python bot.py
 ### استفاده
 
 * لینک بفرست → انتخاب کیفیت (یا حالت ⚡ سریع برای تحویل خودکار)
-* پست اسلایدی اینستاگرام (`/p/...`) و پست کامیونیتی یوتیوب (`/post/...`) → همهٔ عکس‌ها/اسلایدها به‌صورت آلبوم
+* پست اسلایدی اینستاگرام (`/p/...`) و پست کامیونیتی یوتیوب (`/post/...`) → همهٔ عکس‌ها/اسلایدها به‌صورت آلبوم، حتی وقتی فقط با @منشن توی چت بخوایشون
 * `/mp3` قبل از لینک → فقط صدا
 * `/dp username` → عکس پروفایل اینستاگرام
 * توی هر چتی ربات رو `@منشن` کن → همون‌جا جواب می‌ده و فایل رو هم نمایش می‌ده
