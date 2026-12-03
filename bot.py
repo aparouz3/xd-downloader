@@ -2005,7 +2005,7 @@ def _guest_fetch(url: str, note: str) -> dict:
         images, body, author = fetch_yt_post(ytp.group(1))
         if images:
             return {"kind": "photo", "url": images[0]["url"],
-                    "source_url": url,
+                    "source_url": url, "direct": True, "headers": {},
                     "caption": _link_safe_truncate(own or body)}
         return {"error": "عکسی در این پست پیدا نکردم — روی دکمه بزن."}
 
@@ -2753,6 +2753,19 @@ async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
             await wait_msg.edit_text(
                 "❌ عکس/ویدیویی برای این پست پیدا نکردم "
                 "(خصوصی/حذف‌شده یا محدودیت اینستاگرام).")
+            return
+        # A plain single-video /p/ post keeps the usual quality picker in pro
+        # mode; carousels and photo posts go straight to the album path.
+        if len(items) == 1 and items[0]["type"] == "video" and mode_of(chat_id) == "pro":
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
+            lines = _sig_parts(post_text[:500], author, pro=True)
+            await update.message.reply_text(
+                "\n".join(lines) if lines
+                else "ℹ️ اطلاعات افزوده‌ای برای این پست پیدا نشد.")
+            await ask_quality(update, url, user_caption=user_caption)
             return
         label = (f"📸 {len(items)} اسلاید" if len(items) > 1
                  else "📸 پست اینستاگرام")
