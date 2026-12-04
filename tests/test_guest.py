@@ -1251,6 +1251,22 @@ def test_auto_quality_fallback():
         check("manifest-only: gives up after two probes",
               len(tried) == 2)
 
+        # --- D4) an IP-locked manifest (YouTube) stops after ONE probe — the
+        #         download path applies the 50MB cap on the real file anyway
+        tried.clear()
+
+        def locked_manifest(url, fmt):
+            tried.append(fmt)
+            return ("https://manifest.googlevideo.com/api/manifest/"
+                    "hls_playlist/x.m3u8", None)
+
+        bot._yt_stream_url = locked_manifest
+        link, size, err, qual = bot._resolve_stream_url(
+            "https://youtube.com/shorts/x")
+        check("ip-locked manifest: used immediately, no extra probes",
+              (link or "").endswith(".m3u8") and len(tried) == 1
+              and err is None and qual == "Best")
+
         # --- E) _guest_fetch hands the fitted stream to the reply
         bot._yt_stream_url, bot._url_content_length = fake_yt, fake_head
         sizes.clear()

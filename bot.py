@@ -2032,10 +2032,18 @@ def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None, str | No
         link, kind = _yt_stream_url(url, fmt)
         if not link:
             err = err or kind
+            if manifest:
+                break          # a fallback is already in hand — stop probing
             continue
         if "m3u8" in link or "manifest" in link:
-            if manifest:
-                break          # two manifests in a row: stop wasting time
+            # An HLS manifest has no measurable size and cannot be played by
+            # Telegram over a URL. For an IP-locked host (YouTube) the download
+            # path takes over and applies the cap on the real file, so probing
+            # further would only waste ~15s per attempt; otherwise give the
+            # next capped selector one chance to produce a plain mp4.
+            if manifest or _url_is_ip_locked(link):
+                manifest = manifest or link
+                break
             manifest = link
             continue
         size = _url_content_length(link)
@@ -2045,14 +2053,14 @@ def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None, str | No
             small, small_size, small_q = link, size, quality
         log.info("stream is %dMB (> %dMB cap) — retrying at a lower quality",
                  size // (1024 * 1024), TG_FILE_LIMIT // (1024 * 1024))
+    if manifest and small is None:
+        return manifest, 0, None, "Best"
     if small:
         # Hand it downstream: the download ladder re-fetches at lower quality
         # instead of the reply failing outright.
         log.info("no rendition under the cap — passing the smallest (%dMB) "
                  "to the download ladder", small_size // (1024 * 1024))
         return small, small_size, None, small_q
-    if manifest:
-        return manifest, 0, None, "Best"
     return None, 0, _STREAM_ERRS.get(err or "process",
                                      _STREAM_ERRS["process"]), None
 
