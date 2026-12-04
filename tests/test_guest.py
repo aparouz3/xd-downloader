@@ -1163,34 +1163,37 @@ def test_auto_quality_fallback():
     def fake_head(url):
         return sizes.get(links.get(url))
 
+    steps = [fmt for fmt, _q in bot.GUEST_STREAM_STEPS]
     try:
-        # --- A) best rendition is 90MB -> 480p (30MB) is chosen
+        # --- A) best rendition is 90MB -> a capped step (30MB) is chosen
         bot._yt_stream_url, bot._url_content_length = fake_yt, fake_head
-        sizes.update({"best/bestvideo": 90 << 20,
-                      "b[filesize<=48000000]": 90 << 20,
-                      "b[height<=720]": 60 << 20,
-                      "b[height<=480]": 30 << 20})
+        sizes.update({steps[0]: 90 << 20,     # best/bestvideo
+                      steps[1]: 60 << 20,     # compound <=720
+                      steps[2]: 30 << 20})    # compound <=480  (fits)
         link, size, err, qual = bot._resolve_stream_url(
             "https://example.com/watch?v=1")
         check("auto-downgrade: no error raised", err is None)
         check("auto-downgrade: stepped past the oversized renditions",
-              "b[height<=720]" in tried and "b[height<=480]" in tried)
+              steps[1] in tried and steps[2] in tried)
         check("auto-downgrade: returned the rendition that fits",
-              links.get(link) == "b[height<=480]")
+              links.get(link) == steps[2])
         check("auto-downgrade: reports the fitted size", size == 30 << 20)
         check("auto-downgrade: under the 50MB cap", size < 50 << 20)
         check("auto-downgrade: reports the matching quality preset",
               qual == "480p")
+        check("auto-downgrade: never walks past the fitting step",
+              steps[3] not in tried)
 
-        # --- B) every rendition is over the cap -> honest refusal
+        # --- B) every rendition is over the cap: the smallest goes downstream
+        #         so the DOWNLOAD ladder can re-fetch it at a lower quality
         tried.clear()
-        sizes.update({fmt: 200 << 20 for fmt in bot.GUEST_STREAM_STEPS})
+        sizes.update({fmt: 200 << 20 for fmt in steps})
         link, size, err, qual = bot._resolve_stream_url(
             "https://example.com/watch?v=1")
-        check("all-too-big: refused with the real size",
-              link is None and err and "200" in err)
+        check("all-too-big: no refusal, the smallest is offered",
+              link is not None and err is None and size > 50 << 20)
         check("all-too-big: every step was attempted",
-              len(tried) == len(bot.GUEST_STREAM_STEPS))
+              len(tried) == len(steps))
 
         # --- C) size unknown -> keep the old behaviour (first link wins)
         tried.clear()
@@ -1206,6 +1209,10 @@ def test_auto_quality_fallback():
         link, size, err, qual = bot._resolve_stream_url("https://example.com/x")
         check("timeout keeps the timeout message",
               link is None and err == bot._STREAM_ERRS["timeout"])
+        bot._yt_stream_url = lambda u, f: (None, "process")
+        link, size, err, qual = bot._resolve_stream_url("https://example.com/x")
+        check("unresolvable link reports the parse error",
+              link is None and err == bot._STREAM_ERRS["process"])
 
         # --- D2) an HLS manifest (no measurable size) is only a last resort:
         #         a real mp4 with a known size wins over it
@@ -1215,7 +1222,7 @@ def test_auto_quality_fallback():
 
         def half_manifest(url, fmt):
             tried.append(fmt)
-            if fmt == "best/bestvideo":
+            if fmt == steps[0]:
                 return "https://cdn.example/master.m3u8", None
             link = "https://cdn.example/%d.mp4" % len(tried)
             links[link] = fmt
@@ -1223,11 +1230,26 @@ def test_auto_quality_fallback():
 
         bot._yt_stream_url = half_manifest
         bot._url_content_length = lambda u: sizes.get(links.get(u))
-        sizes.update({"b[filesize<=48000000]": 20 << 20})
+        sizes.update({steps[1]: 20 << 20})
         link, size, err, qual = bot._resolve_stream_url(
             "https://example.com/watch?v=1")
         check("manifest deferred: real mp4 preferred",
               (link or "").endswith(".mp4") and size == 20 << 20)
+
+        # --- D3) manifest-only source: fall back after two probes, no stall
+        tried.clear()
+
+        def only_manifest(url, fmt):
+            tried.append(fmt)
+            return "https://cdn.example/master.m3u8", None
+
+        bot._yt_stream_url = only_manifest
+        link, size, err, qual = bot._resolve_stream_url(
+            "https://example.com/watch?v=1")
+        check("manifest-only: manifest used as last resort",
+              (link or "").endswith(".m3u8") and err is None and qual == "Best")
+        check("manifest-only: gives up after two probes",
+              len(tried) == 2)
 
         # --- E) _guest_fetch hands the fitted stream to the reply
         bot._yt_stream_url, bot._url_content_length = fake_yt, fake_head

@@ -1968,21 +1968,19 @@ async def _guest_edit(ctx, inline_message_id: str | None, text: str,
 # Format selectors tried in order by _resolve_stream_url: the plain "best"
 # first, then progressively smaller renditions, so a 90MB Short simply gets
 # delivered at a lower quality instead of being refused.
-GUEST_STREAM_STEPS = ["best/bestvideo",
-                      "b[filesize<=48000000]",
-                      "b[height<=720]", "b[height<=480]",
-                      "b[height<=360]", "b[height<=240]", "b[height<=144]"]
-
-# Which quality preset each step corresponds to, so the step that produced a
-# fitting URL is also the preset the disk-download path starts from (no point
-# downloading the 90MB rendition just to discover it is too big again).
-_STEP_QUALITY = {"best/bestvideo": "Best",
-                 "b[filesize<=48000000]": "720p",
-                 "b[height<=720]": "720p",
-                 "b[height<=480]": "480p",
-                 "b[height<=360]": "360p",
-                 "b[height<=240]": "240p",
-                 "b[height<=144]": "144p"}
+# Format selectors tried in order by _resolve_stream_url: plain "best" first
+# (what the bot always asked for), then compound ladders whose own fallback
+# chain picks the largest rendition still under Telegram's cap — one yt-dlp
+# extraction per step, so this stays fast.
+GUEST_STREAM_STEPS = [
+    ("best/bestvideo", "Best"),
+    ("b[filesize<=47000000]/b[height<=720]/b[height<=480]/b[height<=360]"
+     "/b[height<=240]/b[height<=144]", "720p"),
+    ("b[filesize<=30000000]/b[height<=480]/b[height<=360]/b[height<=240]"
+     "/b[height<=144]", "480p"),
+    ("b[filesize<=15000000]/b[height<=360]/b[height<=240]/b[height<=144]",
+     "360p"),
+]
 
 _STREAM_ERRS = {
     "timeout": "پیدا کردن لینک مستقیم بیش از حد طول کشید — دوباره تلاش کن.",
@@ -2016,41 +2014,44 @@ def _yt_stream_url(url: str, fmt: str) -> tuple[str | None, str | None]:
 
 
 def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None, str | None]:
-    """A direct stream URL that fits Telegram's 50MB cap.
+    """A direct stream URL, capped to Telegram's 50MB upload limit.
 
     -> (link, size, error, quality-label). The best rendition of a YouTube
-    Short is routinely ~90MB, which Telegram refuses. Instead of bouncing that
-    back to the user, the height/filesize cap is stepped down until the stream
-    fits (a HEAD request measures each candidate). An HLS manifest has no
-    measurable size and cannot be played by Telegram over a URL, so it is kept
-    only as a last resort. Returns an error only when every rendition that
-    could be resolved is over the cap — or nothing resolved at all.
+    Short is routinely ~90MB, which Telegram refuses; instead of bouncing that
+    back to the user the cap is stepped down until a rendition fits (a HEAD
+    request measures each candidate). When even the smallest rendition is over
+    the cap the SMALLEST one is returned anyway, so the download path's own
+    quality ladder gets its chance before anything is refused. An HLS manifest
+    has no measurable size and cannot be played by Telegram over a URL, so it
+    is only used when no plain mp4 could be resolved.
     """
-    small, small_size, small_fmt = None, 0, None
+    small, small_size, small_q = None, 0, None
     manifest = None
     err = None
-    for fmt in GUEST_STREAM_STEPS:
+    for fmt, quality in GUEST_STREAM_STEPS:
         link, kind = _yt_stream_url(url, fmt)
         if not link:
             err = err or kind
             continue
         if "m3u8" in link or "manifest" in link:
-            manifest = manifest or link
+            if manifest:
+                break          # two manifests in a row: stop wasting time
+            manifest = link
             continue
         size = _url_content_length(link)
         if size is None or size <= TG_FILE_LIMIT:
-            return link, size or 0, None, _STEP_QUALITY.get(fmt, "720p")
+            return link, size or 0, None, quality
         if small is None or size < small_size:
-            small, small_size, small_fmt = link, size, fmt
+            small, small_size, small_q = link, size, quality
         log.info("stream is %dMB (> %dMB cap) — retrying at a lower quality",
                  size // (1024 * 1024), TG_FILE_LIMIT // (1024 * 1024))
     if small:
-        return None, small_size, (
-            f"فایل {small_size // (1024 * 1024)}MB است — حتی کم‌کیفیت‌ترین نسخه "
-            "هم از سقف ۵۰MB تلگرام بیشتره."), None
+        # Hand it downstream: the download ladder re-fetches at lower quality
+        # instead of the reply failing outright.
+        log.info("no rendition under the cap — passing the smallest (%dMB) "
+                 "to the download ladder", small_size // (1024 * 1024))
+        return small, small_size, None, small_q
     if manifest:
-        # Nothing measurable resolved; the downstream path downloads it and
-        # applies the same size cap on the real file.
         return manifest, 0, None, "Best"
     return None, 0, _STREAM_ERRS.get(err or "process",
                                      _STREAM_ERRS["process"]), None
