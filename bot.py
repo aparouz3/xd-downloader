@@ -1973,6 +1973,17 @@ GUEST_STREAM_STEPS = ["best/bestvideo",
                       "b[height<=720]", "b[height<=480]",
                       "b[height<=360]", "b[height<=240]", "b[height<=144]"]
 
+# Which quality preset each step corresponds to, so the step that produced a
+# fitting URL is also the preset the disk-download path starts from (no point
+# downloading the 90MB rendition just to discover it is too big again).
+_STEP_QUALITY = {"best/bestvideo": "Best",
+                 "b[filesize<=48000000]": "720p",
+                 "b[height<=720]": "720p",
+                 "b[height<=480]": "480p",
+                 "b[height<=360]": "360p",
+                 "b[height<=240]": "240p",
+                 "b[height<=144]": "144p"}
+
 _STREAM_ERRS = {
     "timeout": "پیدا کردن لینک مستقیم بیش از حد طول کشید — دوباره تلاش کن.",
     "process": "این لینک رو نتونستم پردازش کنم — روی دکمه بزن.",
@@ -2004,33 +2015,45 @@ def _yt_stream_url(url: str, fmt: str) -> tuple[str | None, str | None]:
     return link, None
 
 
-def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None]:
-    """A direct stream URL that fits Telegram's 50MB cap -> (link, size, err).
+def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None, str | None]:
+    """A direct stream URL that fits Telegram's 50MB cap.
 
-    The best rendition of a YouTube Short is routinely ~90MB, which Telegram
-    refuses. Instead of bouncing that back to the user, the height/filesize cap
-    is stepped down until the stream fits (a HEAD request measures each
-    candidate). Returns an error only when even the smallest rendition that
+    -> (link, size, error, quality-label). The best rendition of a YouTube
+    Short is routinely ~90MB, which Telegram refuses. Instead of bouncing that
+    back to the user, the height/filesize cap is stepped down until the stream
+    fits (a HEAD request measures each candidate). An HLS manifest has no
+    measurable size and cannot be played by Telegram over a URL, so it is kept
+    only as a last resort. Returns an error only when every rendition that
     could be resolved is over the cap — or nothing resolved at all.
     """
-    small, small_size, err = None, 0, None
+    small, small_size, small_fmt = None, 0, None
+    manifest = None
+    err = None
     for fmt in GUEST_STREAM_STEPS:
         link, kind = _yt_stream_url(url, fmt)
         if not link:
             err = err or kind
             continue
+        if "m3u8" in link or "manifest" in link:
+            manifest = manifest or link
+            continue
         size = _url_content_length(link)
         if size is None or size <= TG_FILE_LIMIT:
-            return link, size or 0, None
+            return link, size or 0, None, _STEP_QUALITY.get(fmt, "720p")
         if small is None or size < small_size:
-            small, small_size = link, size
+            small, small_size, small_fmt = link, size, fmt
         log.info("stream is %dMB (> %dMB cap) — retrying at a lower quality",
                  size // (1024 * 1024), TG_FILE_LIMIT // (1024 * 1024))
     if small:
         return None, small_size, (
             f"فایل {small_size // (1024 * 1024)}MB است — حتی کم‌کیفیت‌ترین نسخه "
-            "هم از سقف ۵۰MB تلگرام بیشتره.")
-    return None, 0, _STREAM_ERRS.get(err or "process", _STREAM_ERRS["process"])
+            "هم از سقف ۵۰MB تلگرام بیشتره."), None
+    if manifest:
+        # Nothing measurable resolved; the downstream path downloads it and
+        # applies the same size cap on the real file.
+        return manifest, 0, None, "Best"
+    return None, 0, _STREAM_ERRS.get(err or "process",
+                                     _STREAM_ERRS["process"]), None
 
 
 def _url_content_length(url: str) -> int | None:
@@ -2127,10 +2150,11 @@ def _guest_fetch(url: str, note: str) -> dict:
 
     # Resolve ONE progressive (video+audio in a single file) stream URL that
     # fits Telegram's upload cap — see _resolve_stream_url.
-    link, size, err = _resolve_stream_url(url)
+    link, size, err, quality = _resolve_stream_url(url)
     if err:
         return {"error": err}
     return {"kind": "video", "url": link, "source_url": url,
+            "quality": quality,
             "width": 0, "height": 0,
             "duration": 0, "caption": _link_safe_truncate(own)}
 
@@ -2393,6 +2417,11 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
     kind = work.get("kind")
     cap = work.get("caption") or None
     source = work.get("source_url") or work.get("url", "")
+    # Quality the URL resolver already fitted under the 50MB cap — start the
+    # real download there instead of the (possibly oversized) default.
+    start_q = work.get("quality") or GUEST_QUALITY
+    if start_q not in QUALITIES:
+        start_q = GUEST_QUALITY
     path = None
     pub_name = None
 
@@ -2414,14 +2443,14 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                 path = dest
             except Exception:
                 path, err, _post_caption = await asyncio.to_thread(
-                    run_ytdlp, source, GUEST_QUALITY, False)
+                    run_ytdlp, source, start_q, False)
                 if err:
                     await _guest_edit(ctx, inline_message_id, f"❌ {err}",
                                       reply_markup=reply_markup)
                     return
         else:
             path, err, _post_caption = await asyncio.to_thread(
-                run_ytdlp, source, GUEST_QUALITY, False)
+                run_ytdlp, source, start_q, False)
             if err:
                 await _guest_edit(ctx, inline_message_id, f"❌ {err}",
                                   reply_markup=reply_markup)
@@ -2433,7 +2462,7 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
         # removed first so yt-dlp does not consider it already downloaded.
         # A `direct` CDN URL has no lower rendition to ask for, so it keeps the
         # plain refusal below.
-        for low in ([] if work.get("direct") else quality_ladder(GUEST_QUALITY)):
+        for low in ([] if work.get("direct") else quality_ladder(start_q)):
             if size <= TG_FILE_LIMIT:
                 break
             log.info("guest file is %dMB (> %dMB cap) — re-downloading at %s",

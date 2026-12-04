@@ -1170,7 +1170,8 @@ def test_auto_quality_fallback():
                       "b[filesize<=48000000]": 90 << 20,
                       "b[height<=720]": 60 << 20,
                       "b[height<=480]": 30 << 20})
-        link, size, err = bot._resolve_stream_url("https://example.com/watch?v=1")
+        link, size, err, qual = bot._resolve_stream_url(
+            "https://example.com/watch?v=1")
         check("auto-downgrade: no error raised", err is None)
         check("auto-downgrade: stepped past the oversized renditions",
               "b[height<=720]" in tried and "b[height<=480]" in tried)
@@ -1178,11 +1179,14 @@ def test_auto_quality_fallback():
               links.get(link) == "b[height<=480]")
         check("auto-downgrade: reports the fitted size", size == 30 << 20)
         check("auto-downgrade: under the 50MB cap", size < 50 << 20)
+        check("auto-downgrade: reports the matching quality preset",
+              qual == "480p")
 
         # --- B) every rendition is over the cap -> honest refusal
         tried.clear()
         sizes.update({fmt: 200 << 20 for fmt in bot.GUEST_STREAM_STEPS})
-        link, size, err = bot._resolve_stream_url("https://example.com/watch?v=1")
+        link, size, err, qual = bot._resolve_stream_url(
+            "https://example.com/watch?v=1")
         check("all-too-big: refused with the real size",
               link is None and err and "200" in err)
         check("all-too-big: every step was attempted",
@@ -1191,27 +1195,52 @@ def test_auto_quality_fallback():
         # --- C) size unknown -> keep the old behaviour (first link wins)
         tried.clear()
         bot._url_content_length = lambda u: None
-        link, size, err = bot._resolve_stream_url("https://example.com/watch?v=1")
+        link, size, err, qual = bot._resolve_stream_url(
+            "https://example.com/watch?v=1")
         check("unknown size: first stream accepted",
               err is None and link is not None and size == 0)
         check("unknown size: only one resolution run", len(tried) == 1)
 
         # --- D) yt-dlp failing outright still reports the right message
         bot._yt_stream_url = lambda u, f: (None, "timeout")
-        link, size, err = bot._resolve_stream_url("https://example.com/x")
+        link, size, err, qual = bot._resolve_stream_url("https://example.com/x")
         check("timeout keeps the timeout message",
               link is None and err == bot._STREAM_ERRS["timeout"])
+
+        # --- D2) an HLS manifest (no measurable size) is only a last resort:
+        #         a real mp4 with a known size wins over it
+        tried.clear()
+        sizes.clear()
+        links.clear()
+
+        def half_manifest(url, fmt):
+            tried.append(fmt)
+            if fmt == "best/bestvideo":
+                return "https://cdn.example/master.m3u8", None
+            link = "https://cdn.example/%d.mp4" % len(tried)
+            links[link] = fmt
+            return link, None
+
+        bot._yt_stream_url = half_manifest
+        bot._url_content_length = lambda u: sizes.get(links.get(u))
+        sizes.update({"b[filesize<=48000000]": 20 << 20})
+        link, size, err, qual = bot._resolve_stream_url(
+            "https://example.com/watch?v=1")
+        check("manifest deferred: real mp4 preferred",
+              (link or "").endswith(".mp4") and size == 20 << 20)
 
         # --- E) _guest_fetch hands the fitted stream to the reply
         bot._yt_stream_url, bot._url_content_length = fake_yt, fake_head
         sizes.clear()
         bot._resolve_stream_url = lambda u: (
-            "https://cdn.example/fit.mp4", 42 << 20, None)
+            "https://cdn.example/fit.mp4", 42 << 20, None, "720p")
         work = bot._guest_fetch("https://example.com/watch?v=2", "")
         check("guest fetch uses the size-fitted stream",
               work.get("kind") == "video"
               and (work.get("url") or "").endswith("fit.mp4"))
-        bot._resolve_stream_url = lambda u: (None, 0, "پست پیدا نشد.")
+        check("guest fetch passes the fitted quality on",
+              work.get("quality") == "720p")
+        bot._resolve_stream_url = lambda u: (None, 0, "پست پیدا نشد.", None)
         work = bot._guest_fetch("https://example.com/watch?v=3", "")
         check("guest fetch propagates the size refusal",
               bool(work.get("error")))
