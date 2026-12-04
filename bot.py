@@ -323,7 +323,22 @@ QUALITIES = {
     "720p":  "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
     "1080p": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
     "Best":  "bestvideo+bestaudio/best",
+    "360p":  "bestvideo[height<=360]+bestaudio/best[height<=360]/best",
+    "240p":  "bestvideo[height<=240]+bestaudio/best[height<=240]/best",
+    "144p":  "bestvideo[height<=144]+bestaudio/best[height<=144]/best",
 }
+
+# Best-first quality ladder. When a rendition turns out to be larger than
+# Telegram's 50MB upload cap the bot walks DOWN this list by itself instead
+# of telling the user to go pick a lower quality again.
+QUALITY_ORDER = ["Best", "1080p", "720p", "480p", "360p", "240p", "144p"]
+
+
+def quality_ladder(quality: str) -> list[str]:
+    """Steps strictly BELOW `quality`, best first (empty for the lowest one)."""
+    if quality not in QUALITY_ORDER:
+        quality = "720p"
+    return QUALITY_ORDER[QUALITY_ORDER.index(quality) + 1:]
 
 
 # ── yt-dlp runner (blocking; runs in thread via asyncio.to_thread) ──────
@@ -1950,6 +1965,74 @@ async def _guest_edit(ctx, inline_message_id: str | None, text: str,
         log.info("guest reply edit skipped: %s", exc)
 
 
+# Format selectors tried in order by _resolve_stream_url: the plain "best"
+# first, then progressively smaller renditions, so a 90MB Short simply gets
+# delivered at a lower quality instead of being refused.
+GUEST_STREAM_STEPS = ["best/bestvideo",
+                      "b[filesize<=48000000]",
+                      "b[height<=720]", "b[height<=480]",
+                      "b[height<=360]", "b[height<=240]", "b[height<=144]"]
+
+_STREAM_ERRS = {
+    "timeout": "پیدا کردن لینک مستقیم بیش از حد طول کشید — دوباره تلاش کن.",
+    "process": "این لینک رو نتونستم پردازش کنم — روی دکمه بزن.",
+    "scheme":  "لینک مستقیم معتبر نبود — روی دکمه بزن.",
+}
+
+
+def _yt_stream_url(url: str, fmt: str) -> tuple[str | None, str | None]:
+    """`yt-dlp -g -f FMT` -> (direct URL, error-kind).
+
+    error-kind is one of _STREAM_ERRS and only set when nothing resolved.
+    """
+    cmd = [YTDLP, "--no-playlist", "--no-warnings",
+           "--socket-timeout", "30", "-g", "-f", fmt]
+    cookies_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "cookies.txt")
+    if os.path.isfile(cookies_file):
+        cmd += ["--cookies", cookies_file]
+    cmd.append(url)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    if out.returncode != 0 or not out.stdout.strip():
+        return None, "process"
+    link = out.stdout.strip().splitlines()[-1].strip()
+    if not link.startswith(("http://", "https://")):
+        return None, "scheme"
+    return link, None
+
+
+def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None]:
+    """A direct stream URL that fits Telegram's 50MB cap -> (link, size, err).
+
+    The best rendition of a YouTube Short is routinely ~90MB, which Telegram
+    refuses. Instead of bouncing that back to the user, the height/filesize cap
+    is stepped down until the stream fits (a HEAD request measures each
+    candidate). Returns an error only when even the smallest rendition that
+    could be resolved is over the cap — or nothing resolved at all.
+    """
+    small, small_size, err = None, 0, None
+    for fmt in GUEST_STREAM_STEPS:
+        link, kind = _yt_stream_url(url, fmt)
+        if not link:
+            err = err or kind
+            continue
+        size = _url_content_length(link)
+        if size is None or size <= TG_FILE_LIMIT:
+            return link, size or 0, None
+        if small is None or size < small_size:
+            small, small_size = link, size
+        log.info("stream is %dMB (> %dMB cap) — retrying at a lower quality",
+                 size // (1024 * 1024), TG_FILE_LIMIT // (1024 * 1024))
+    if small:
+        return None, small_size, (
+            f"فایل {small_size // (1024 * 1024)}MB است — حتی کم‌کیفیت‌ترین نسخه "
+            "هم از سقف ۵۰MB تلگرام بیشتره.")
+    return None, 0, _STREAM_ERRS.get(err or "process", _STREAM_ERRS["process"])
+
+
 def _url_content_length(url: str) -> int | None:
     """Best-effort Content-Length of a remote stream (HEAD). None = unknown."""
     try:
@@ -2042,33 +2125,11 @@ def _guest_fetch(url: str, note: str) -> dict:
             return work
         return {"error": "رسانه‌ای در این پست پیدا نکردم — روی دکمه بزن."}
 
-    # Resolve ONE progressive (video+audio in a single file) stream URL.
-    cmd = [
-        YTDLP,
-        "--no-playlist",
-        "--no-warnings",
-        "--socket-timeout", "30",
-        "-g",
-        "-f", "best/bestvideo",
-    ]
-    cookies_file = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "cookies.txt")
-    if os.path.isfile(cookies_file):
-        cmd += ["--cookies", cookies_file]
-    cmd.append(url)
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    except subprocess.TimeoutExpired:
-        return {"error": "پیدا کردن لینک مستقیم بیش از حد طول کشید — دوباره تلاش کن."}
-    if out.returncode != 0 or not out.stdout.strip():
-        return {"error": "این لینک رو نتونستم پردازش کنم — روی دکمه بزن."}
-    link = out.stdout.strip().splitlines()[-1].strip()
-    if not link.startswith(("http://", "https://")):
-        return {"error": "لینک مستقیم معتبر نبود — روی دکمه بزن."}
-    size = _url_content_length(link)
-    if size and size > TG_FILE_LIMIT:
-        return {"error": (f"فایل {size // (1024 * 1024)}MB است — بزرگ‌تر از سقف "
-                          "۵۰MB تلگرام.\nروی دکمه بزن تا با کیفیت پایین‌تر بیاد.")}
+    # Resolve ONE progressive (video+audio in a single file) stream URL that
+    # fits Telegram's upload cap — see _resolve_stream_url.
+    link, size, err = _resolve_stream_url(url)
+    if err:
+        return {"error": err}
     return {"kind": "video", "url": link, "source_url": url,
             "width": 0, "height": 0,
             "duration": 0, "caption": _link_safe_truncate(own)}
@@ -2367,6 +2428,30 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                 return
 
         size = os.path.getsize(path)
+        # Telegram refuses anything over 50MB. Rather than failing, re-download
+        # at successively lower qualities until it fits — the oversized file is
+        # removed first so yt-dlp does not consider it already downloaded.
+        # A `direct` CDN URL has no lower rendition to ask for, so it keeps the
+        # plain refusal below.
+        for low in ([] if work.get("direct") else quality_ladder(GUEST_QUALITY)):
+            if size <= TG_FILE_LIMIT:
+                break
+            log.info("guest file is %dMB (> %dMB cap) — re-downloading at %s",
+                     size // (1024 * 1024), TG_FILE_LIMIT // (1024 * 1024), low)
+            await _guest_edit(ctx, inline_message_id,
+                f"⚠️ فایل {size // (1024 * 1024)}MB — بزرگ‌تر از سقف تلگرام؛ "
+                f"در حال دریافت با کیفیت {low} ...", reply_markup=reply_markup)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            path, err, _post_caption = await asyncio.to_thread(
+                run_ytdlp, source, low, False)
+            if err or not path:
+                await _guest_edit(ctx, inline_message_id, f"❌ {err}",
+                                  reply_markup=reply_markup)
+                return
+            size = os.path.getsize(path)
         if size > TG_FILE_LIMIT:
             await _guest_edit(ctx, inline_message_id,
                 f"❌ فایل {size // (1024*1024)}MB است — بزرگ‌تر از سقف ۵۰MB تلگرام.",
@@ -3086,6 +3171,22 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
             await wait_msg.edit_text(f"❌ {err}")
             return
         size = os.path.getsize(path)
+        # Too big for Telegram: take a lower rendition instead of refusing.
+        for h in (720, 480, 360, 240, 144):
+            if size <= DOC_LIMIT:
+                break
+            if cap_height and h >= cap_height:
+                continue
+            log.info("x video is %dMB (> %dMB cap) — retrying at <=%dp",
+                     size // (1024 * 1024), DOC_LIMIT // (1024 * 1024), h)
+            await wait_msg.edit_text(
+                f"⚠️ فایل {size // (1024*1024)}MB — بزرگ‌تر از سقف تلگرام؛ "
+                f"در حال دریافت با کیفیت {h}p ...")
+            path, err = await asyncio.to_thread(download_x_video, tweet_id, h)
+            if err or not path:
+                await wait_msg.edit_text(f"❌ {err}")
+                return
+            size = os.path.getsize(path)
         if size > DOC_LIMIT:
             await wait_msg.edit_text(
                 f"❌ فایل {size // (1024*1024)}MB است — کیفیت پایین‌تر رو انتخاب کن.")
@@ -3191,6 +3292,29 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
             return
 
         size = os.path.getsize(path)
+        # Telegram refuses anything over 50MB: step the quality down AUTOMATIC-
+        # ALLY instead of sending the user back to the picker. The oversized
+        # file is removed first so yt-dlp does not see it as already downloaded.
+        if not audio_only:
+            for low in quality_ladder(quality):
+                if size <= DOC_LIMIT:
+                    break
+                log.info("file is %dMB (> %dMB cap) — re-downloading at %s",
+                         size // (1024 * 1024), DOC_LIMIT // (1024 * 1024), low)
+                await wait_msg.edit_text(
+                    f"⚠️ فایل {size // (1024*1024)}MB — بزرگ‌تر از سقف تلگرام؛ "
+                    f"در حال دریافت با کیفیت {low} ...")
+                await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO)
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                path, err, post_caption = await asyncio.to_thread(
+                    run_ytdlp, url, low, audio_only)
+                if err or not path:
+                    await wait_msg.edit_text(f"❌ {err}")
+                    return
+                size = os.path.getsize(path)
         is_image = not audio_only and _sniff_kind(path) == "photo"
         fallback = os.path.splitext(os.path.basename(path or ""))[0][:60]
         # user's own note (text besides the link) > post caption > filename
@@ -3203,9 +3327,8 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
                 "\n".join(_sig_parts(caption, fetch_post_meta(url)[1], pro=True)))
         if size > DOC_LIMIT:
             await wait_msg.edit_text(
-                f"❌ فایل {size // (1024*1024)}MB است — بزرگ‌تر از سقف ۵۰MB تلگرام.\n"
-                "کیفیت پایین‌تر رو امتحان کن."
-            )
+                f"❌ فایل {size // (1024*1024)}MB است — حتی کم‌کیفیت‌ترین نسخه "
+                "هم از سقف ۵۰MB تلگرام بیشتره.")
             os.remove(path)
             return
 

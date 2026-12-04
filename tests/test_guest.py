@@ -1130,10 +1130,101 @@ def test_x_video_duration_integer():
     run(scenario())
 
 
+def test_auto_quality_fallback():
+    """A 90MB stream must be re-fetched at a lower quality, not refused.
+
+    Telegram caps uploads at 50MB. The bot has to walk the quality down by
+    itself (guest reply, private-chat download, X video) instead of telling
+    the user to go pick a lower quality again.
+    """
+    check("ladder under Best starts at 1080p",
+          bot.quality_ladder("Best")[:2] == ["1080p", "720p"])
+    check("ladder under 720p",
+          bot.quality_ladder("720p") == ["480p", "360p", "240p", "144p"])
+    check("ladder under 480p", bot.quality_ladder("480p") == ["360p", "240p", "144p"])
+    check("lowest quality has no ladder", bot.quality_ladder("144p") == [])
+    check("unknown quality falls back safely",
+          bot.quality_ladder("??") == ["480p", "360p", "240p", "144p"])
+
+    orig_resolve, orig_yt, orig_head = (bot._resolve_stream_url,
+                                         bot._yt_stream_url,
+                                         bot._url_content_length)
+    orig_fetch = bot._guest_fetch
+    tried, links = [], {}
+
+    def fake_yt(url, fmt):
+        tried.append(fmt)
+        link = "https://cdn.example/s%d.mp4" % len(tried)
+        links[link] = fmt
+        return link, None
+
+    sizes = {}
+
+    def fake_head(url):
+        return sizes.get(links.get(url))
+
+    try:
+        # --- A) best rendition is 90MB -> 480p (30MB) is chosen
+        bot._yt_stream_url, bot._url_content_length = fake_yt, fake_head
+        sizes.update({"best/bestvideo": 90 << 20,
+                      "b[filesize<=48000000]": 90 << 20,
+                      "b[height<=720]": 60 << 20,
+                      "b[height<=480]": 30 << 20})
+        link, size, err = bot._resolve_stream_url("https://example.com/watch?v=1")
+        check("auto-downgrade: no error raised", err is None)
+        check("auto-downgrade: stepped past the oversized renditions",
+              "b[height<=720]" in tried and "b[height<=480]" in tried)
+        check("auto-downgrade: returned the rendition that fits",
+              links.get(link) == "b[height<=480]")
+        check("auto-downgrade: reports the fitted size", size == 30 << 20)
+        check("auto-downgrade: under the 50MB cap", size < 50 << 20)
+
+        # --- B) every rendition is over the cap -> honest refusal
+        tried.clear()
+        sizes.update({fmt: 200 << 20 for fmt in bot.GUEST_STREAM_STEPS})
+        link, size, err = bot._resolve_stream_url("https://example.com/watch?v=1")
+        check("all-too-big: refused with the real size",
+              link is None and err and "200" in err)
+        check("all-too-big: every step was attempted",
+              len(tried) == len(bot.GUEST_STREAM_STEPS))
+
+        # --- C) size unknown -> keep the old behaviour (first link wins)
+        tried.clear()
+        bot._url_content_length = lambda u: None
+        link, size, err = bot._resolve_stream_url("https://example.com/watch?v=1")
+        check("unknown size: first stream accepted",
+              err is None and link is not None and size == 0)
+        check("unknown size: only one resolution run", len(tried) == 1)
+
+        # --- D) yt-dlp failing outright still reports the right message
+        bot._yt_stream_url = lambda u, f: (None, "timeout")
+        link, size, err = bot._resolve_stream_url("https://example.com/x")
+        check("timeout keeps the timeout message",
+              link is None and err == bot._STREAM_ERRS["timeout"])
+
+        # --- E) _guest_fetch hands the fitted stream to the reply
+        bot._yt_stream_url, bot._url_content_length = fake_yt, fake_head
+        sizes.clear()
+        bot._resolve_stream_url = lambda u: (
+            "https://cdn.example/fit.mp4", 42 << 20, None)
+        work = bot._guest_fetch("https://example.com/watch?v=2", "")
+        check("guest fetch uses the size-fitted stream",
+              work.get("kind") == "video"
+              and (work.get("url") or "").endswith("fit.mp4"))
+        bot._resolve_stream_url = lambda u: (None, 0, "پست پیدا نشد.")
+        work = bot._guest_fetch("https://example.com/watch?v=3", "")
+        check("guest fetch propagates the size refusal",
+              bool(work.get("error")))
+    finally:
+        bot._resolve_stream_url, bot._yt_stream_url = orig_resolve, orig_yt
+        bot._url_content_length, bot._guest_fetch = orig_head, orig_fetch
+
+
 for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
            test_guest_carousel_album, test_x_video_duration_integer,
+           test_auto_quality_fallback,
            test_multi_user, test_panel, test_media_posts, test_app_wiring,
            test_start_redeem, test_start_gate_for_strangers]:
     print("\n--", fn.__name__)
