@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import shutil
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -1287,11 +1288,81 @@ def test_auto_quality_fallback():
         bot._url_content_length, bot._guest_fetch = orig_head, orig_fetch
 
 
+def test_oversize_download_ladder():
+    """A 90MB guest file is re-fetched lower — never refused with a complaint.
+
+    The old code stopped at the size check ("فایل 90MB است ... روی دکمه بزن
+    تا با کیفیت پایین‌تر بیاد") and made the user ask again. Now the download
+    walks down quality_ladder(start) until the file fits, and only then
+    publishes it.
+    """
+    orig_ytdlp = bot.run_ytdlp
+    orig_pub = bot.publish_public_file
+    orig_sched = bot.schedule_public_cleanup
+    tmp = tempfile.mkdtemp(prefix="xd_ladder_")
+    calls, notes = [], []
+
+    def fake_ytdlp(url, quality, audio_only):
+        calls.append(quality)
+        p = os.path.join(tmp, "f_%s.mp4" % quality)
+        # 51MB / 51MB / 10MB: first two are over the 50MB cap
+        mb = {"1080p": 51, "720p": 51, "480p": 10}.get(quality, 4)
+        with open(p, "wb") as fh:
+            fh.seek((mb << 20) - 1)
+            fh.write(b"\0")
+        return p, None, ""
+
+    async def scenario():
+        bot.run_ytdlp = fake_ytdlp
+        bot.publish_public_file = lambda p: ("https://pub.example/v.mp4", "v.mp4")
+        bot.schedule_public_cleanup = lambda *a, **k: None
+        fake = DeliverBot()
+        work = {"kind": "video",
+                "url": "https://video.twimg.com/x.mp4",
+                "source_url": "https://youtube.com/shorts/over50",
+                "quality": "1080p", "caption": "cap"}
+        await bot._guest_disk_deliver(SimpleNamespace(bot=fake), "im1", work,
+                                      reply_markup="MARKUP")
+        check("ladder: started at the requested quality",
+              calls == ["1080p", "720p", "480p"])
+        check("ladder: no refusal text was sent to the user",
+              not any("❌" in (t or "") for t, _ in fake.text_edits))
+        check("ladder: the user is told while it re-fetches",
+              any("۵۰MB" in (t or "") or "کیفیت" in (t or "")
+                  for t, _ in fake.text_edits))
+        check("ladder: reply upgraded once a fitting file exists",
+              len(fake.media_edits) == 1)
+        if fake.media_edits:
+            m, imid, markup = fake.media_edits[0]
+            check("ladder: delivered the size-fitted rendition",
+                  m.media == "https://pub.example/v.mp4")
+            check("ladder: deep-link button kept", markup == "MARKUP")
+
+        # --- a `direct` CDN URL has no lower rendition: it refuses plainly
+        calls.clear()
+        fake2 = DeliverBot()
+        direct = {"kind": "video",
+                  "direct": True,
+                  "url": "https://127.0.0.1:1/huge.mp4",
+                  "source_url": "https://127.0.0.1:1/huge.mp4",
+                  "quality": "1080p", "caption": "cap"}
+        await bot._guest_disk_deliver(SimpleNamespace(bot=fake2), "im2", direct)
+        check("direct URL: no pointless quality retry", calls == ["1080p"])
+        check("direct URL: the plain size refusal is kept",
+              any("❌" in (t or "") for t, _ in fake2.text_edits))
+
+    run(scenario())
+    bot.run_ytdlp = orig_ytdlp
+    bot.publish_public_file = orig_pub
+    bot.schedule_public_cleanup = orig_sched
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
            test_guest_carousel_album, test_x_video_duration_integer,
-           test_auto_quality_fallback,
+           test_auto_quality_fallback, test_oversize_download_ladder,
            test_multi_user, test_panel, test_media_posts, test_app_wiring,
            test_start_redeem, test_start_gate_for_strangers]:
     print("\n--", fn.__name__)
