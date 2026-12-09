@@ -21,13 +21,14 @@
 | | |
 |---|---|
 | 🎬 **Quality picker** | 480p / 720p / 1080p / Best, or a one-tap **⚡ Quick** mode that just delivers. |
-| 🖼️ **X photo albums** | Multi-photo posts arrive as one Telegram album — no quality prompt. |
+| 🖼️ **X slide posts** | Multi-photo **and mixed photo/video** posts — including the author's own thread — arrive as one Telegram album. |
 | 📸 **Instagram & YouTube posts** | Instagram `/p/` carousels and YouTube community posts with multiple images arrive as photo albums. |
 | 🎙️ **`/mp3`** | Prefix any link with `/mp3` to extract audio only. |
 | 📸 **`/dp`** | Instagram profile-picture downloader. |
 | 📝 **Captions & threads** | Post text, author signature and full self-reply chains are preserved. |
 | 🌐 **Guest Mode** | Mention the bot *inside any chat* — it replies right there (Bot API 10.0). |
 | 👥 **Multi-user panel** | Grant/revoke access for other users from `/panel`. |
+| 📊 **Usage stats & limits** | Per-user download/byte counters, plus admin-chosen rate limits. |
 | 📤 **Channel publishing** | One button re-posts a result natively into your channel. |
 | 🧹 **500 MB aware** | Housekeeping script keeps the whole account inside a 500 MB quota. |
 
@@ -88,15 +89,53 @@ The bot ships with a small access-control layer:
 
 | Command | Who | What |
 |---|---|---|
-| `/panel` | admin | Interactive panel: add / list / delete / refresh / status |
+| `/panel` | admin | Interactive panel: users, usage stats, limits, disk |
 | `/add <id>` | admin | Grant access — or reply to the user's message with `/add` |
 | `/del <id>` | admin | Revoke access (the main admin can never be removed) |
 | `/users` | admin | Current allow-list |
+| `/stats` | admin | Usage of every user · `/stats <id>` · `/stats disk` |
+| `/limit <id> <preset>` | admin | Apply / change a user's rate limit |
+| `/resetusage <id\|all>` | admin | Zero the counters (the policy stays) |
+| `/mystats` | **everyone** | Your own usage and remaining budget |
 | `/whoami` | **everyone** | Shows your numeric Telegram id — how a stranger asks for access |
 | `/cancel` | everyone | Aborts a pending `/add` / `/del` input |
 
 A user who is not allowed yet gets their numeric id automatically on `/start`,
 so they can hand it straight to the admin.
+
+### Usage stats & per-user limits
+
+Every finished delivery is counted in `usage.json` (git-ignored, next to
+`bot.py`): lifetime totals, per-kind counters and a rolling event log used for
+the last-hour / last-24h windows. The admin decides **who** is limited, with
+`limits.json` holding the policy and **two independent counters**:
+
+* **attempts** — requests that passed the gate (cooldown + hourly cap);
+* **events** — successful deliveries with their real byte size (daily count +
+  MB budget).
+
+Strategies, checked in order: cooldown between requests, rolling-hour request
+cap, rolling-24h download count, rolling-24h MB budget, and one download at a
+time per user. New users are **unlimited** until the admin opts them in.
+
+| Preset | Per hour | Per 24h | MB / 24h | Cooldown |
+|---|---|---|---|---|
+| `off` | — | — | — | — |
+| `light` | 10 | 30 | 300 | 10 s |
+| `medium` | 5 | 15 | 150 | 30 s |
+| `strict` | 2 | 5 | 40 | 120 s |
+| `custom` | `min(day, 10)` | your value | your value | your value |
+
+```bash
+/limit 123456789 medium
+/limit 123456789 custom 10 100 30   # per day, MB, seconds
+/limit 123456789 off
+/stats 123456789
+/mystats
+```
+
+The main admin (`ALLOWED_USER_ID`) is exempt by default so the owner can never
+lock himself out; set `XD_LIMIT_ADMIN=1` to apply limits to the admin too.
 
 ---
 
@@ -153,6 +192,9 @@ journalctl -u xd-bot -f
 | `ALLOWED_USER_ID` | `5669842121` | **Main admin** (numeric Telegram id). |
 | `ALLOWED_USER_IDS` | *(empty)* | Extra allowed ids, separated by `,` ` ` or `;`. |
 | `XD_DOWNLOAD_DIR` | `/root/xd-downloader/downloads` | Scratch directory for downloads. |
+| `XD_USAGE_FILE` | `usage.json` next to `bot.py` | Usage counters / event log. |
+| `XD_LIMITS_FILE` | `limits.json` next to `bot.py` | Per-user limit policy. |
+| `XD_LIMIT_ADMIN` | `0` | Set `1` to apply limits to the main admin too. |
 
 ### Guest Mode
 
@@ -204,6 +246,8 @@ xd-downloader/
 ├── xd-bot.service       # systemd unit
 ├── tests/
 │   └── test_guest.py    # offline suite (no network, no Telegram)
+├── usage.json           # runtime counters (git-ignored)
+├── limits.json          # per-user limit policy (git-ignored)
 ├── README.md
 └── LICENSE
 ```
@@ -266,6 +310,7 @@ python bot.py
 ### استفاده
 
 * لینک بفرست → انتخاب کیفیت (یا حالت ⚡ سریع برای تحویل خودکار)
+* پست اسلایدی X (چند عکس، ترکیب عکس و ویدیو، و ادامهٔ توییتِ خود نویسنده) → همهٔ اسلایدها به‌صورت یک آلبوم
 * پست اسلایدی اینستاگرام (`/p/...`) و پست کامیونیتی یوتیوب (`/post/...`) → همهٔ عکس‌ها/اسلایدها به‌صورت آلبوم (با @منشن: عکس اول + شمارش اسلایدها و دکمهٔ «دریافت در پیوی» برای آلبوم کامل)
 * `/mp3` قبل از لینک → فقط صدا
 * `/dp username` → عکس پروفایل اینستاگرام
@@ -275,14 +320,49 @@ python bot.py
 
 | دستور | توضیح |
 |---|---|
-| `/panel` | پنل مدیریت (افزودن/حذف/فهرست/وضعیت) |
+| `/panel` | پنل مدیریت (کاربران، آمار، محدودیت‌ها، دیسک) |
 | `/add <شناسه>` | افزودن کاربر — یا ریپلای `/add` روی پیام کاربر |
 | `/del <شناسه>` | حذف کاربر |
 | `/users` | فهرست کاربران مجاز |
+| `/stats` | آمار مصرف همه · `/stats <شناسه>` · `/stats disk` |
+| `/limit <شناسه> <پریست>` | تعیین/تغییر سقف مصرف کاربر |
+| `/resetusage <شناسه\|all>` | صفر کردن شمارنده‌ها (سیاست محدودیت می‌ماند) |
+| `/mystats` | مصرف و سقف خودت (برای همه) |
 | `/whoami` | نمایش شناسهٔ عددی خودت (برای همه) |
 | `/cancel` | لغو عملیات در جریان |
 
 کاربران در فایل `users.json` (کنار `bot.py` و خارج از گیت) ذخیره می‌شن.
+
+### آمار مصرف و سقف هر کاربر
+
+مدیر برای هر کاربر تصمیم می‌گیرد سقف داشته باشد یا نه؛ کاربر جدید تا وقتی
+مدیر او را محدود نکند **بی‌سقف** است. دو شمارندهٔ مستقل نگه‌داری می‌شود:
+
+* **درخواست‌ها** — هر درخواستی که از گیت رد شود (فاصلهٔ زمانی + سقف ساعتی)؛
+* **تحویل‌ها** — هر دانلود موفق با حجم واقعی (سقف روزانه + بودجهٔ مگابایت).
+
+ترتیب بررسی: فاصلهٔ بین درخواست‌ها، سقف درخواست در ساعت، تعداد دانلود در ۲۴
+ساعت، بودجهٔ مگابایت در ۲۴ ساعت، و فقط یک دانلود هم‌زمان برای هر کاربر.
+
+| پریست | در ساعت | در ۲۴ ساعت | مگابایت | فاصله |
+|---|---|---|---|---|
+| `off` | — | — | — | — |
+| `light` | ۱۰ | ۳۰ | ۳۰۰ | ۱۰ ثانیه |
+| `medium` | ۵ | ۱۵ | ۱۵۰ | ۳۰ ثانیه |
+| `strict` | ۲ | ۵ | ۴۰ | ۱۲۰ ثانیه |
+| `custom` | `min(روزانه, 10)` | مقدار شما | مقدار شما | مقدار شما |
+
+```bash
+/limit 123456789 medium
+/limit 123456789 custom 10 100 30   # روزانه، مگابایت، ثانیه
+/limit 123456789 off
+/stats 123456789
+/mystats
+```
+
+مدیر اصلی (`ALLOWED_USER_ID`) به‌صورت پیش‌فرض معاف است تا خودش قفل نشود؛ با
+`XD_LIMIT_ADMIN=1` محدودیت روی مدیر هم اعمال می‌شود. وضعیت در فایل‌های
+`usage.json` و `limits.json` (خارج از گیت) ذخیره می‌شود.
 
 ### حافظه
 

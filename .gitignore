@@ -6,6 +6,12 @@ cookies.txt
 users.json
 host_tool.py
 
+# runtime state (usage stats + per-user limits)
+usage.json
+limits.json
+usage.json.tmp
+limits.json.tmp
+
 # python
 __pycache__/
 *.pyc
