@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 os.environ.setdefault("XD_DOWNLOAD_DIR", tempfile.gettempdir())
@@ -1026,6 +1027,215 @@ def test_media_posts():
           any(c[0] == "dl" for c in calls))
 
 
+def test_x_slides_and_usage_limits():
+    """X slide posts must keep EVERY media item, and limits must do their math."""
+    # --- ordered media: photos and videos in the post's own order --------
+    tweet = {"media": {"all": [
+        {"type": "photo", "url": "https://pbs/p1.jpg"},
+        {"type": "video", "url": "https://video/v1.mp4",
+         "duration": 5.0, "width": 1280, "height": 720,
+         "variants": [
+             {"url": "https://video/v1-320.mp4", "content_type": "video/mp4",
+              "bitrate": 100000},
+             {"url": "https://video/v1-720.mp4", "content_type": "video/mp4",
+              "bitrate": 200000},
+         ]},
+        {"type": "photo", "url": "https://pbs/p2.jpg"},
+    ]}}
+    items = bot._x_items_from_tweet(tweet)
+    check("X slides keep post order",
+          [i["type"] for i in items] == ["photo", "video", "photo"])
+    check("X slide urls preserved",
+          [i["url"] for i in items] == [
+              "https://pbs/p1.jpg", "https://video/v1.mp4", "https://pbs/p2.jpg"])
+    check("X video variants parsed", len(items[1]["variants"]) == 2)
+    check("X video duration kept", items[1]["duration"] == 5.0)
+
+    # `media.all` uses `formats` (not `variants`); keep the mp4 renditions only
+    vfmt = bot._x_items_from_tweet({"media": {"all": [
+        {"type": "video", "url": "https://video/v.mp4", "duration": 3,
+         "formats": [
+             {"url": "https://video/v.m3u8", "container": "m3u8"},
+             {"url": "https://video/v-480.mp4", "container": "mp4",
+              "bitrate": 500000},
+         ]}]}})
+    check("X `formats` mapped to mp4 variants",
+          [v["url"] for v in vfmt[0]["variants"]]
+          == ["https://video/v-480.mp4"])
+
+    # older payloads have no `all`; photos/videos are separate arrays
+    fallback = bot._x_items_from_tweet({"media": {
+        "photos": [{"url": "https://pbs/a.jpg"}],
+        "videos": [{"url": "https://video/b.mp4"}],
+    }})
+    check("X photos+videos fallback works",
+          [i["type"] for i in fallback] == ["photo", "video"])
+
+    # --- guest fetch announces all slides (mosaic path) ------------------
+    orig_media = bot.x_media_items
+    orig_thread = bot.x_thread_media_items
+    orig_cap = bot.x_tweet_caption
+    orig_self = bot.x_self_reply_continuation
+    try:
+        bot.x_media_items = lambda tid: items
+        bot.x_thread_media_items = lambda tid: []
+        bot.x_tweet_caption = lambda tid: "cap"
+        bot.x_self_reply_continuation = lambda tid: []
+        work = bot._guest_fetch("https://x.com/u/status/123", "")
+        check("guest X multi carries every slide",
+              len(work.get("items") or []) == 3)
+        check("guest X reply shows the first slide",
+              work.get("url") == "https://pbs/p1.jpg")
+        bot.x_media_items = lambda tid: [items[0]]
+        single = bot._guest_fetch("https://x.com/u/status/123", "")
+        check("guest X single has no mosaic items", "items" not in single)
+    finally:
+        bot.x_media_items = orig_media
+        bot.x_thread_media_items = orig_thread
+        bot.x_tweet_caption = orig_cap
+        bot.x_self_reply_continuation = orig_self
+
+    # --- downloader keeps good slides when one rendition is broken -------
+    tmp = tempfile.mkdtemp(prefix="xd-slides-")
+    orig_photo, orig_video = bot._fetch_x_photo, bot._fetch_x_video_item
+
+    def fake_photo(url, d, i):
+        p = os.path.join(d, f"{i:02d}.jpg")
+        with open(p, "wb") as fh:
+            fh.write(b"\xff\xd8\xff\xe0" + b"0" * 8)
+        return p
+
+    def fake_video(it, d, i):
+        p = os.path.join(d, f"{i:02d}.mp4")
+        with open(p, "wb") as fh:
+            fh.write(b"\x00\x00\x00\x20ftypisom" + b"0" * 4)
+        return p
+
+    try:
+        bot._fetch_x_photo = fake_photo
+        bot._fetch_x_video_item = fake_video
+        got, failed = bot.download_x_items(items, tmp)
+    finally:
+        bot._fetch_x_photo, bot._fetch_x_video_item = orig_photo, orig_video
+    check("X downloader returns every slide", len(got) == 3 and failed == 0)
+    check("X downloader keeps slide kinds",
+          [g["type"] for g in got] == ["photo", "video", "photo"])
+
+    # --- album group refusal falls back to per-item sends ----------------
+    class FallbackBot:
+        def __init__(self):
+            self.groups = []
+            self.singles = []
+
+        async def send_media_group(self, chat_id, media):
+            self.groups.append(len(media))
+            raise BadRequest("can't parse inputmedia")
+
+        async def send_photo(self, chat_id, photo=None, caption=None):
+            self.singles.append(("photo", caption))
+            return SimpleNamespace(photo=[SimpleNamespace(file_id="p")],
+                                   video=None, caption=caption)
+
+        async def send_video(self, chat_id, video=None, caption=None, **kw):
+            self.singles.append(("video", caption))
+            return SimpleNamespace(photo=None, video=SimpleNamespace(file_id="v"),
+                                   caption=caption)
+
+    fb = FallbackBot()
+    sent = run(bot._send_media_album(
+        SimpleNamespace(bot=fb), 1, got[:3], "cap"))
+    check("album falls back to single sends", len(sent) == 3)
+    check("album fallback captions only the first item",
+          fb.singles[0][1] == "cap"
+          and all(c is None for _, c in fb.singles[1:]))
+
+    # --- usage engine + per-user limits ----------------------------------
+    state_dir = tempfile.mkdtemp(prefix="xd-limits-")
+    orig_usage, orig_limits = bot.USAGE, bot.LIMITS
+    orig_ufile, orig_lfile = bot.USAGE_FILE, bot.LIMITS_FILE
+    orig_attempts = dict(bot._ATTEMPTS)
+    orig_running = dict(bot._RUNNING)
+    bot.USAGE_FILE = os.path.join(state_dir, "usage.json")
+    bot.LIMITS_FILE = os.path.join(state_dir, "limits.json")
+    bot.USAGE = {"users": {}}
+    bot.LIMITS = {"users": {}}
+    bot._ATTEMPTS.clear()
+    bot._RUNNING.clear()
+    uid = 424242
+    now = time.time()
+    try:
+        check("new users default to off", bot.preset_of(uid) == "off")
+        check("no limit lets the request through", bot.rate_status(uid)[0])
+        check("byte formatter", bot.fmt_bytes(5 * 1024 * 1024) == "5.0 MB")
+        check("wait formatter", bot.fmt_wait(90) == "1د 30ث")
+
+        bot.set_limit(uid, "medium")
+        lim = bot.get_limit(uid)
+        check("preset is stored", bot.preset_of(uid) == "medium")
+        check("medium caps",
+              lim == {"hour": 5, "day": 15, "mb_day": 150, "cooldown": 30})
+
+        bot.note_attempt(uid)
+        ok, why, retry = bot.rate_status(uid)
+        check("cooldown blocks an instant retry", not ok and retry > 0)
+        check("cooldown message is Persian", "صبر" in why)
+
+        bot._ATTEMPTS[bot._ukey(uid)] = [now - 10] * 5
+        ok, why, retry = bot.rate_status(uid)
+        check("hourly cap blocks the 6th request", not ok and retry > 0)
+
+        bot._ATTEMPTS.clear()
+        bot.record_usage(uid, "video", 5 * 1024 * 1024)
+        n, b = bot.usage_window(uid, 3600)
+        check("record_usage logs a delivery", n == 1 and b == 5 * 1024 * 1024)
+        check("one delivery is still under the caps", bot.rate_status(uid)[0])
+
+        for _ in range(14):
+            bot.record_usage(uid, "video", 1)
+        ok, why, _ = bot.rate_status(uid)
+        check("daily count cap blocks at 15", not ok and "سقف روزانه" in why)
+
+        bot.USAGE = {"users": {}}
+        bot.record_usage(uid, "video", 150 * 1024 * 1024)
+        ok, why, _ = bot.rate_status(uid)
+        check("daily MB budget blocks at 150MB", not ok and "MB" in why)
+
+        bot.USAGE = {"users": {}}
+        bot._ATTEMPTS.clear()
+        bot._RUNNING[bot._ukey(uid)] = 1
+        ok, why, _ = bot.rate_status(uid)
+        check("one download at a time per user", not ok and "در جریان" in why)
+        bot._RUNNING.clear()
+
+        bot.set_limit(uid, "custom",
+                      {"hour": 3, "day": 4, "mb_day": 5, "cooldown": 6})
+        check("custom caps are stored",
+              bot.get_limit(uid) == {"hour": 3, "day": 4,
+                                     "mb_day": 5, "cooldown": 6}
+              and bot.preset_of(uid) == "custom")
+
+        bot.set_limit(uid, "off")
+        check("off removes the limit", bot.get_limit(uid) is None)
+
+        bot.set_limit(bot.ALLOWED_USER_ID, "strict")
+        check("main admin is exempt by default",
+              bot.get_limit(bot.ALLOWED_USER_ID) is None)
+
+        check("usage detail renders", "مصرف" in bot.usage_detail_text(uid))
+        check("usage summary renders",
+              "آمار مصرف" in bot.usage_summary_text())
+        check("disk report renders", "وضعیت دیسک" in bot.disk_report_text())
+    finally:
+        bot.USAGE, bot.LIMITS = orig_usage, orig_limits
+        bot.USAGE_FILE, bot.LIMITS_FILE = orig_ufile, orig_lfile
+        bot._ATTEMPTS.clear()
+        bot._ATTEMPTS.update(orig_attempts)
+        bot._RUNNING.clear()
+        bot._RUNNING.update(orig_running)
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(state_dir, ignore_errors=True)
+
+
 def test_app_wiring():
     app = bot.Application.builder().token("123456:ABCDEF").build()
     if bot.GUEST_MODE:
@@ -1362,6 +1572,7 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
            test_guest_carousel_album, test_x_video_duration_integer,
+           test_x_slides_and_usage_limits,
            test_auto_quality_fallback, test_oversize_download_ladder,
            test_multi_user, test_panel, test_media_posts, test_app_wiring,
            test_start_redeem, test_start_gate_for_strangers]:

@@ -246,6 +246,397 @@ def remove_extra_user(uid: int) -> bool:
     return True
 
 
+# ── Usage stats + per-user rate limits ─────────────────────────────────
+# The admin decides per user how much downloading is acceptable. Two small
+# JSON files next to bot.py (both gitignored) carry the state:
+#
+#   usage.json   — what each account actually received: lifetime totals,
+#                  per-kind counters and a rolling event log (last 30 days,
+#                  capped at 300 events) used for the last-hour / last-24h
+#                  windows.
+#   limits.json  — the policy: {"users": {"<uid>": "medium"}} (preset name)
+#                  or a custom dict {"hour", "day", "mb_day", "cooldown"}.
+#
+# Two counters keep reporting honest:
+#   * attempts — every request that passed the gate (cooldown + hourly cap),
+#   * events   — successful deliveries with their real byte size (daily
+#                count + MB budget). A delivery is counted after it is sent,
+#                so a byte budget can overshoot by at most one delivery.
+DATA_DIR = os.path.dirname(os.path.abspath(__file__))
+USAGE_FILE = os.environ.get("XD_USAGE_FILE", os.path.join(DATA_DIR, "usage.json"))
+LIMITS_FILE = os.environ.get("XD_LIMITS_FILE", os.path.join(DATA_DIR, "limits.json"))
+
+# Strategies, in the order they are checked:
+#   cooldown  — seconds between two requests (anti-spam)
+#   hour      — max requests in a rolling hour
+#   day       — max successful downloads in a rolling 24h
+#   mb_day    — max bytes delivered in a rolling 24h
+#   (concurrency is always 1: one download per user at a time)
+LIMIT_PRESETS = {
+    "off": None,
+    "light": {"hour": 10, "day": 30, "mb_day": 300, "cooldown": 10},
+    "medium": {"hour": 5, "day": 15, "mb_day": 150, "cooldown": 30},
+    "strict": {"hour": 2, "day": 5, "mb_day": 40, "cooldown": 120},
+}
+PRESET_LABELS = {
+    "off": "🚫 بدون سقف",
+    "light": "🟢 سبک — ۳۰/روز · ۳۰۰MB · ۱۰s",
+    "medium": "🟡 متوسط — ۱۵/روز · ۱۵۰MB · ۳۰s",
+    "strict": "🔴 سخت — ۵/روز · ۴۰MB · ۲min",
+}
+# The main admin is exempt by default (the owner must never lock himself
+# out); set XD_LIMIT_ADMIN=1 to apply limits to the admin too.
+LIMIT_ADMIN = os.environ.get("XD_LIMIT_ADMIN", "0") == "1"
+USAGE_EVENT_CAP = 300
+USAGE_MAX_AGE = 30 * 86400
+
+USAGE_LOCK = threading.Lock()
+USAGE: dict = {"users": {}}
+LIMITS: dict = {"users": {}}
+_ATTEMPTS: dict[str, list[float]] = {}   # uid -> request timestamps (last hour)
+_RUNNING: dict[str, int] = {}            # uid -> active downloads
+
+
+def _load_state(path: str, default: dict) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return default
+    except Exception as e:
+        log.warning("%s unreadable: %s", path, e)
+        return default
+    return data if isinstance(data, dict) else default
+
+
+def _save_state(path: str, payload: dict) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+USAGE = _load_state(USAGE_FILE, {"users": {}})
+if not isinstance(USAGE.get("users"), dict):
+    USAGE = {"users": {}}
+LIMITS = _load_state(LIMITS_FILE, {"users": {}})
+if not isinstance(LIMITS.get("users"), dict):
+    LIMITS = {"users": {}}
+
+
+def _ukey(uid) -> str:
+    return str(int(uid))
+
+
+def fmt_bytes(n: float) -> str:
+    n = float(n or 0)
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.1f} GB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{int(n)} B"
+
+
+def fmt_wait(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds >= 3600:
+        return f"{seconds // 3600}س {seconds % 3600 // 60}د"
+    if seconds >= 60:
+        return f"{seconds // 60}د {seconds % 60}ث"
+    return f"{seconds}ث"
+
+
+def _usage_rec(uid) -> dict:
+    return USAGE["users"].setdefault(_ukey(uid), {
+        "first": int(time.time()), "last": 0, "name": "",
+        "total": {"n": 0, "bytes": 0, "fail": 0},
+        "kinds": {}, "events": [],
+    })
+
+
+def record_usage(uid, kind: str, size: int = 0, ok: bool = True,
+                 name: str = "") -> None:
+    """Persist one finished delivery (or a failure) for ``uid``."""
+    if not uid:
+        return
+    now = int(time.time())
+    with USAGE_LOCK:
+        rec = _usage_rec(uid)
+        rec["last"] = now
+        if name:
+            rec["name"] = name
+        if ok:
+            rec["total"]["n"] = int(rec["total"].get("n", 0)) + 1
+            rec["total"]["bytes"] = int(rec["total"].get("bytes", 0)) + int(size or 0)
+            rec["kinds"][kind] = int(rec["kinds"].get(kind, 0)) + 1
+            rec["events"].append([now, int(size or 0), kind])
+            cutoff = now - USAGE_MAX_AGE
+            rec["events"] = [e for e in rec["events"] if e[0] >= cutoff][-USAGE_EVENT_CAP:]
+        else:
+            rec["total"]["fail"] = int(rec["total"].get("fail", 0)) + 1
+        try:
+            _save_state(USAGE_FILE, USAGE)
+        except Exception as e:
+            log.warning("usage.json write failed: %s", e)
+
+
+def usage_window(uid, seconds: int = 86400) -> tuple[int, int]:
+    """(deliveries, bytes) inside the last ``seconds`` (default 24h)."""
+    rec = USAGE["users"].get(_ukey(uid)) or {}
+    cutoff = time.time() - seconds
+    events = [e for e in rec.get("events", []) if e[0] >= cutoff]
+    return len(events), sum(int(e[1]) for e in events)
+
+
+def note_attempt(uid) -> None:
+    """Remember a request that passed the gate (cooldown/hourly window)."""
+    now = time.time()
+    with USAGE_LOCK:
+        hist = [t for t in _ATTEMPTS.get(_ukey(uid), []) if t > now - 3600]
+        hist.append(now)
+        _ATTEMPTS[_ukey(uid)] = hist[-200:]
+
+
+def note_run_start(uid) -> None:
+    if uid:
+        k = _ukey(uid)
+        _RUNNING[k] = _RUNNING.get(k, 0) + 1
+
+
+def note_run_end(uid) -> None:
+    if not uid:
+        return
+    k = _ukey(uid)
+    left = _RUNNING.get(k, 0) - 1
+    if left > 0:
+        _RUNNING[k] = left
+    else:
+        _RUNNING.pop(k, None)
+
+
+def preset_of(uid) -> str:
+    """The preset name a user is on ('off' when no limit is set)."""
+    if int(uid) == ALLOWED_USER_ID and not LIMIT_ADMIN:
+        return "off"
+    raw = LIMITS["users"].get(_ukey(uid))
+    if not raw:
+        return "off"
+    if isinstance(raw, str):
+        return raw if raw in LIMIT_PRESETS else "off"
+    return "custom"
+
+
+def get_limit(uid) -> dict | None:
+    """The active caps for a user, or None when unlimited."""
+    if int(uid) == ALLOWED_USER_ID and not LIMIT_ADMIN:
+        return None
+    raw = LIMITS["users"].get(_ukey(uid))
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        return LIMIT_PRESETS.get(raw)
+    return raw if isinstance(raw, dict) else None
+
+
+def set_limit(uid, preset: str, custom: dict | None = None) -> bool:
+    with USAGE_LOCK:
+        if preset == "off":
+            LIMITS["users"].pop(_ukey(uid), None)
+        elif preset == "custom":
+            LIMITS["users"][_ukey(uid)] = dict(custom or {})
+        elif preset in LIMIT_PRESETS:
+            LIMITS["users"][_ukey(uid)] = preset
+        else:
+            return False
+        try:
+            _save_state(LIMITS_FILE, LIMITS)
+        except Exception as e:
+            log.warning("limits.json write failed: %s", e)
+            return False
+    return True
+
+
+def rate_status(uid) -> tuple[bool, str, int]:
+    """(allowed, reason, retry_after_seconds) for a new request."""
+    lim = get_limit(uid)
+    if not lim:
+        return True, "", 0
+    now = time.time()
+    with USAGE_LOCK:
+        hist = [t for t in _ATTEMPTS.get(_ukey(uid), []) if t > now - 3600]
+    cooldown = int(lim.get("cooldown") or 0)
+    if cooldown and hist and now - hist[-1] < cooldown:
+        left = cooldown - (now - hist[-1])
+        return (False, f"⏳ خیلی سریع بود — تا {fmt_wait(left)} دیگه صبر کن.", int(left))
+    hourly = int(lim.get("hour") or 0)
+    if hourly and len(hist) >= hourly:
+        left = 3600 - (now - hist[-hourly])
+        return (False, f"⏳ سقف ساعتی پر شده ({hourly} درخواست). "
+                       f"تا {fmt_wait(left)} دیگه آزاد می‌شه.", int(left))
+    n24, b24 = usage_window(uid)
+    daily = int(lim.get("day") or 0)
+    if daily and n24 >= daily:
+        return (False, f"📉 سقف روزانه‌ات پر شده ({daily} دانلود در ۲۴ ساعت).", 0)
+    mb_day = int(lim.get("mb_day") or 0)
+    if mb_day and b24 >= mb_day * 1024 * 1024:
+        return (False, f"📉 سقف حجم روزانه‌ات پر شده "
+                       f"({fmt_bytes(b24)} از {mb_day}MB در ۲۴ ساعت).", 0)
+    if _RUNNING.get(_ukey(uid), 0) >= 1:
+        return False, "⏳ یه دانلود از حسابت در جریانه — صبر کن تموم شه.", 5
+    return True, "", 0
+
+
+async def rate_gate(update: Update) -> bool:
+    """False (and a Persian notice) when the user is over a cap."""
+    user = update.effective_user
+    if user is None:
+        return True
+    ok, why, _retry = rate_status(user.id)
+    if not ok:
+        try:
+            await update.effective_message.reply_text(why)
+        except Exception:
+            pass
+        return False
+    note_attempt(user.id)
+    return True
+
+
+def actor_of(update: Update) -> tuple[int | None, str]:
+    """(uid, display name) of whoever triggered this update."""
+    user = update.effective_user
+    if user is None:
+        return None, ""
+    return user.id, (user.full_name or user.username or "")
+
+
+def usage_detail_text(uid) -> str:
+    key = _ukey(uid)
+    rec = USAGE["users"].get(key) or {}
+    total = rec.get("total") or {}
+    n24, b24 = usage_window(key, 86400)
+    n7, b7 = usage_window(key, 7 * 86400)
+    kinds = rec.get("kinds") or {}
+    lim = get_limit(uid)
+    name = EXTRA_USERS.get(int(uid)) or rec.get("name") or "—"
+    lines = [f"📊 مصرف {name} · {uid}"]
+    if not rec:
+        lines.append("هنوز هیچ دانلودی ثبت نشده.")
+    else:
+        lines.append(f"امروز (۲۴ ساعت): {n24} دانلود · {fmt_bytes(b24)}")
+        lines.append(f"۷ روز: {n7} دانلود · {fmt_bytes(b7)}")
+        lines.append(f"کل: {total.get('n', 0)} دانلود · "
+                     f"{fmt_bytes(total.get('bytes', 0))} · "
+                     f"{total.get('fail', 0)} خطا")
+        if kinds:
+            lines.append("نوع: " + " · ".join(
+                f"{k}={v}" for k, v in sorted(kinds.items())))
+        if rec.get("last"):
+            lines.append("آخرین فعالیت: "
+                         + time.strftime("%Y-%m-%d %H:%M",
+                                         time.localtime(rec["last"])))
+    if lim:
+        lines.append("")
+        lines.append(f"⏱ محدودیت: ساعتی {lim.get('hour', 0)} · "
+                     f"روزانه {lim.get('day', 0)} · "
+                     f"{lim.get('mb_day', 0)}MB · "
+                     f"cooldown {lim.get('cooldown', 0)}s")
+        if lim.get("mb_day"):
+            lines.append(f"باقی‌ماندهٔ حجم امروز: "
+                         f"{fmt_bytes(max(0, lim['mb_day'] * 1024 * 1024 - b24))}")
+    else:
+        lines.append("\n⏱ محدودیت: ندارد")
+    return "\n".join(lines)
+
+
+def usage_summary_text() -> str:
+    ids = sorted(allowed_ids())
+    if not ids:
+        return "کاربری ثبت نشده."
+    lines = ["📊 آمار مصرف کاربران", ""]
+    for i, uid in enumerate(ids, 1):
+        n24, b24 = usage_window(uid, 86400)
+        total = ((USAGE["users"].get(_ukey(uid)) or {}).get("total") or {})
+        name = EXTRA_USERS.get(uid) or "—"
+        lim = preset_of(uid)
+        mark = "👑" if uid == ALLOWED_USER_ID else "•"
+        lines.append(f"{mark} {i}. {name} · {uid}")
+        lines.append(f"     امروز {n24} / {fmt_bytes(b24)} — "
+                     f"کل {total.get('n', 0)} / {fmt_bytes(total.get('bytes', 0))} — "
+                     f"{PRESET_LABELS.get(lim, lim)}")
+    lines += ["", "جزئیات: /stats <شناسه> · دیسک: /stats disk"]
+    return "\n".join(lines)
+
+
+def limits_kb() -> InlineKeyboardMarkup:
+    rows = []
+    for uid in sorted(allowed_ids()):
+        name = EXTRA_USERS.get(uid) or ("مدیر" if uid == ALLOWED_USER_ID else "—")
+        rows.append([InlineKeyboardButton(
+            f"{name} · {uid} · {preset_of(uid)}",
+            callback_data=f"adm:lim:{uid}")])
+    rows.append([InlineKeyboardButton("🔙 پنل", callback_data="adm:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def limit_user_kb(uid) -> InlineKeyboardMarkup:
+    cur = preset_of(uid)
+    rows = [[InlineKeyboardButton(("✅ " if k == cur else "") + label,
+                                  callback_data=f"adm:set:{uid}:{k}")]
+            for k, label in PRESET_LABELS.items()]
+    rows.append([InlineKeyboardButton("📊 آمار این کاربر",
+                                      callback_data=f"adm:ustat:{uid}")])
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data="adm:limits")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _setup_log_lines(n: int = 60) -> list[str]:
+    """Last lines of the host's xd-setup.log (one level above the checkout)."""
+    path = os.path.join(os.path.dirname(DATA_DIR), "xd-setup.log")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read().splitlines()[-n:]
+    except Exception:
+        return []
+
+
+def disk_report_text() -> str:
+    lines = ["💾 وضعیت دیسک", ""]
+    try:
+        usage = shutil.disk_usage(DOWNLOAD_DIR)
+        lines.append(f"دیسک: {fmt_bytes(usage.used)} آزاد از "
+                     f"{fmt_bytes(usage.total)}")
+    except Exception as e:
+        lines.append(f"دیسک: نامشخص ({e})")
+    size = 0
+    nfiles = 0
+    try:
+        for root, _dirs, files in os.walk(DOWNLOAD_DIR):
+            for f in files:
+                try:
+                    size += os.path.getsize(os.path.join(root, f))
+                    nfiles += 1
+                except OSError:
+                    pass
+        lines.append(f"downloads/: {nfiles} فایل · {fmt_bytes(size)}")
+    except Exception:
+        pass
+    try:
+        bot_log = os.path.join(os.path.dirname(DOWNLOAD_DIR), "bot.log")
+        if os.path.isfile(bot_log):
+            lines.append(f"bot.log: {fmt_bytes(os.path.getsize(bot_log))}")
+    except Exception:
+        pass
+    clean = [ln for ln in _setup_log_lines() if "[clean]" in ln]
+    if clean:
+        lines.append("")
+        lines.append("آخرین گزارش هاست (سهمیهٔ حساب):")
+        lines.append(clean[-1].split("] ", 1)[-1])
+    return "\n".join(lines)
+
+
 # Guest summons: an explicit XD_GUEST_ALLOWED_IDS list wins, otherwise every
 # allowed user may @mention the bot in a chat it is not a member of.
 GUEST_ALLOWED_IDS = _parse_id_set(os.environ.get("XD_GUEST_ALLOWED_IDS", ""))
@@ -428,16 +819,96 @@ def fetch_x_tweet(tweet_id: str) -> dict | None:
     return None
 
 
-def x_media_urls(tweet_id: str) -> tuple[list[str], int]:
-    """Return (photo_urls, video_count) for an X post. Photos keep ?name=orig."""
+def _x_item_from_media(m: dict) -> dict | None:
+    """Normalise one fxtwitter media entry (photo / video / gif)."""
+    if not isinstance(m, dict):
+        return None
+    kind = (m.get("type") or "").lower()
+    url = m.get("url")
+    if not url:
+        return None
+    if kind == "photo":
+        return {"type": "photo", "url": url,
+                "width": m.get("width"), "height": m.get("height")}
+    if kind in ("video", "gif"):
+        # `media.all` reports renditions under `formats`, `media.videos` under
+        # `variants` — accept both and keep only directly fetchable mp4s.
+        raw = m.get("variants") or m.get("formats") or []
+        variants = [v for v in raw if v.get("url") and (
+            "video/mp4" in (v.get("content_type") or "")
+            or (v.get("container") or "").lower() == "mp4"
+            or ".mp4" in (v.get("url") or ""))]
+        return {"type": "video", "url": url,
+                "width": m.get("width"), "height": m.get("height"),
+                "duration": m.get("duration"), "variants": variants}
+    return None
+
+
+def _x_items_from_tweet(tweet: dict) -> list[dict]:
+    """Every media item of one tweet, in the post's own order."""
+    media = (tweet or {}).get("media") or {}
+    items = [i for i in (_x_item_from_media(m)
+                         for m in (media.get("all") or [])) if i]
+    if items:
+        return items
+    # Older/partial payloads: photos and videos are separate arrays.
+    for p in media.get("photos") or []:
+        it = _x_item_from_media({"type": "photo", **p})
+        if it:
+            items.append(it)
+    for v in media.get("videos") or []:
+        it = _x_item_from_media({"type": "video", **v})
+        if it:
+            items.append(it)
+    return items
+
+
+def x_media_items(tweet_id: str) -> list[dict]:
+    """Ordered media of an X post: photos AND videos (fxtwitter, no auth)."""
     data = fetch_x_tweet(tweet_id)
     if not data:
-        return [], 0
-    tweet = (data or {}).get("tweet") or {}
-    media = tweet.get("media") or {}
-    photos = [p.get("url") for p in media.get("photos", []) if p.get("url")]
-    videos = media.get("videos") or []
-    return photos, len(videos)
+        return []
+    return _x_items_from_tweet(((data or {}).get("tweet")) or {})
+
+
+def x_media_urls(tweet_id: str) -> tuple[list[str], int]:
+    """Back-compat: (photo_urls, video_count) for an X post."""
+    items = x_media_items(tweet_id)
+    return ([i["url"] for i in items if i["type"] == "photo"],
+            len([i for i in items if i["type"] == "video"]))
+
+
+def x_thread_media_items(tweet_id: str) -> list[dict]:
+    """Media attached to the author's OWN continuation tweets (slide threads).
+
+    A "slide post" is often a thread: the root carries 0-1 images and the rest
+    arrive in the author's self-replies. fxtwitter exposes that chain in
+    ``tweet.thread`` (user-routed URL), so every slide can be collected.
+    """
+    handle = x_tweet_author_handle(tweet_id)
+    if not handle:
+        return []
+    try:
+        req = urllib.request.Request(
+            f"https://api.fxtwitter.com/{handle}/status/{tweet_id}",
+            headers={"User-Agent": BROWSER_UA})
+        data = json.loads(
+            urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore"))
+    except Exception as e:
+        log.warning("fxtwitter thread media failed for %s: %s", tweet_id, e)
+        return []
+    thread = ((data or {}).get("tweet") or {}).get("thread")
+    if not isinstance(thread, list):
+        return []
+    items: list[dict] = []
+    seen: set[str] = set()
+    for t in thread:
+        for it in _x_items_from_tweet(t):
+            if it["url"] in seen:
+                continue
+            seen.add(it["url"])
+            items.append(it)
+    return items
 
 
 def x_video_variants(tweet_id: str) -> list[dict]:
@@ -770,6 +1241,119 @@ def download_x_photos(urls: list[str]) -> tuple[list[str], int]:
             log.warning("x photo %s failed: %s", u, e)
             failed += 1
     return paths, failed
+
+
+# Telegram rejects any photo above 10 MB (and needs a real bitmap — not the
+# WebP that X sometimes serves). 9.5 MB leaves headroom for the multipart
+# wrapper, and a smaller `name=` rendition is always available.
+X_PHOTO_MAX_BYTES = 9_500_000
+X_PHOTO_RENDITIONS = ("orig", "4096x4096", "large", "medium")
+
+
+def _x_photo_url(url: str, name: str) -> str:
+    """Same pbs.twimg.com photo at a different `name=` rendition."""
+    if "name=" in url:
+        return re.sub(r"name=[^&]+", f"name={name}", url)
+    return url + ("&" if "?" in url else "?") + "name=" + name
+
+
+def _x_to_jpeg(src: str, dest: str) -> bool:
+    """Re-encode a non-JPEG slide (WebP/AVIF/GIF) to a plain JPEG still."""
+    try:
+        r = subprocess.run(
+            [FFMPEG, "-y", "-loglevel", "error",
+             "-filter_threads", "1", "-i", src, "-threads", "1",
+             "-frames:v", "1", "-q:v", "3", dest],
+            capture_output=True, timeout=90)
+    except Exception as e:  # noqa: BLE001 - one broken slide must not kill the album
+        log.info("x photo convert failed: %s", e)
+        return False
+    return r.returncode == 0 and os.path.isfile(dest) and os.path.getsize(dest) > 0
+
+
+def _fetch_x_photo(url: str, tmpdir: str, idx: int) -> str | None:
+    """Download one X photo, stepping down renditions until it fits Telegram."""
+    for name in X_PHOTO_RENDITIONS:
+        src = os.path.join(tmpdir, f"{idx:02d}.{name}.src")
+        try:
+            req = urllib.request.Request(_x_photo_url(url, name),
+                                         headers={"User-Agent": BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(src, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+        except Exception as e:
+            log.warning("x photo %s (%s) failed: %s", url, name, e)
+            continue
+        if not os.path.isfile(src) or os.path.getsize(src) == 0:
+            continue
+        size = os.path.getsize(src)
+        if size > X_PHOTO_MAX_BYTES:
+            log.info("x photo %d is %.1fMB at %s — trying a smaller rendition",
+                     idx, size / 1048576, name)
+            continue
+        with open(src, "rb") as fh:
+            magic = fh.read(12)
+        if magic.startswith(b"\xff\xd8"):
+            dest = os.path.join(tmpdir, f"{idx:02d}.jpg")
+            os.replace(src, dest)
+            return dest
+        dest = os.path.join(tmpdir, f"{idx:02d}.jpg")
+        if _x_to_jpeg(src, dest):
+            return dest
+        return src
+    return None
+
+
+def _fetch_x_video_item(item: dict, tmpdir: str, idx: int) -> str | None:
+    """Download one video slide, using the best mp4 variant under the 50MB cap."""
+    duration = item.get("duration") or 0
+    width, height = item.get("width"), item.get("height")
+    variants = [{"url": v["url"], "bitrate": v.get("bitrate") or 0,
+                 "duration": duration, "width": width, "height": height}
+                for v in (item.get("variants") or []) if v.get("url")]
+    if not variants:
+        variants = [{"url": item.get("url"), "bitrate": 0,
+                     "duration": duration, "width": width, "height": height}]
+    variants = [v for v in variants if v.get("url")]
+    if not variants:
+        return None
+
+    def est(v):
+        return (v["bitrate"] or 0) * (v.get("duration") or 60) / 8
+
+    ordered = sorted(variants, key=est)
+    fitted = [v for v in ordered if est(v) <= 49_000_000] or ordered[:1]
+    dest = os.path.join(tmpdir, f"{idx:02d}.mp4")
+    for v in reversed(fitted):
+        try:
+            req = urllib.request.Request(v["url"], headers={"User-Agent": BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as fh:
+                shutil.copyfileobj(resp, fh)
+        except Exception as e:
+            log.warning("x video slide %d failed: %s", idx, e)
+            continue
+        if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+            return dest
+    return None
+
+
+def download_x_items(items: list[dict], tmpdir: str) -> tuple[list[dict], int]:
+    """Download every slide of an X post (photos + videos) into ``tmpdir``."""
+    out: list[dict] = []
+    failed = 0
+    for i, it in enumerate(items):
+        try:
+            if it["type"] == "photo":
+                path = _fetch_x_photo(it["url"], tmpdir, i)
+            else:
+                path = _fetch_x_video_item(it, tmpdir, i)
+        except Exception as e:  # noqa: BLE001 - one dead slide must not kill all
+            log.warning("x slide %d failed: %s", i, e)
+            path = None
+        if path:
+            out.append({"path": path, "type": it["type"]})
+        else:
+            failed += 1
+    return out, failed
 
 
 def cleanup_dir(path: str):
@@ -1272,6 +1856,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"📥 لینک از چت مهمان دریافت شد:\n{rec['url']}"
         )
+        if not await rate_gate(update):
+            return
         # The auto-upgrade never writes into a private chat, so the deep link
         # must always run the normal pipeline here — even while the same URL
         # is being upgraded in the chat where the bot was mentioned.
@@ -1287,15 +1873,19 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• /mp3 قبل از لینک = فقط صدا (بدون انتخاب کیفیت)\n"
         "• /dp username یا لینک پروفایل اینستاگرام = عکس پروفایل\n"
         "• توی هر چت (حتی پیوی با دیگران) ربات رو @منشن کن = همون‌جا پیام می‌فرسته\n"
+        "• /mystats = مصرف و سقف خودت\n"
         "• سقف تلگرام: ~۵۰MB — کیفیت‌های بالاتر ممکنه جا نشه"
         + ("\n\n👑 دستورات مدیر:\n"
            "• /panel — پنل مدیریت کاربران\n"
            "• /add <شناسه> یا ریپلای /add روی پیام کاربر — افزودن کاربر\n"
            "• /del <شناسه> — حذف کاربر\n"
            "• /users — فهرست کاربران مجاز\n"
+           "• /stats — آمار مصرف همه · /stats <شناسه> · /stats disk\n"
+           "• /limit <شناسه> <off|light|medium|strict|custom> — ریت‌لیمیت\n"
+           "• /resetusage <شناسه|all> — صفر کردن آمار\n"
            "• /whoami — نمایش شناسه عددی خودت"
            if is_owner(update) else
-           "\n\n✅ تو کاربر مجازی. /whoami بزن اگه شناسه‌ات رو می‌خوای."),
+           "\n\n✅ تو کاربر مجازی. /whoami و /mystats همیشه در دسترسن."),
         reply_markup=mode_kb(update.effective_chat.id),
     )
 
@@ -1606,7 +2196,10 @@ def panel_kb() -> InlineKeyboardMarkup:
          InlineKeyboardButton("➖ حذف کاربر", callback_data="adm:del")],
         [InlineKeyboardButton("📋 فهرست کاربران", callback_data="adm:users"),
          InlineKeyboardButton("🔄 بازخوانی users.json", callback_data="adm:refresh")],
-        [InlineKeyboardButton("ℹ️ وضعیت", callback_data="adm:status")],
+        [InlineKeyboardButton("📊 آمار مصرف", callback_data="adm:stats"),
+         InlineKeyboardButton("⏱ محدودیت‌ها", callback_data="adm:limits")],
+        [InlineKeyboardButton("💾 وضعیت دیسک", callback_data="adm:disk"),
+         InlineKeyboardButton("ℹ️ وضعیت", callback_data="adm:status")],
     ])
 
 
@@ -1632,6 +2225,8 @@ def panel_text() -> str:
 
 
 def status_text() -> str:
+    tracked = len(USAGE.get("users") or {})
+    limited = sum(1 for uid in allowed_ids() if get_limit(uid))
     return "\n".join([
         "⚙️ وضعیت ربات",
         f"👥 کاربران مجاز: {len(allowed_ids())}",
@@ -1639,6 +2234,7 @@ def status_text() -> str:
         f"🔧 کاربران env: {len(ENV_EXTRA_IDS)}",
         f"🌐 Guest Mode: {'روشن' if GUEST_MODE else 'خاموش'}",
         f"📥 تحویل خودکار مهمان: {'روشن' if GUEST_DELIVER else 'خاموش'}",
+        f"📊 کاربر رصدشده: {tracked} · محدودشده: {limited}",
         f"🎬 کش فایل: {len(FILE_CACHE)} مورد",
         f"⏳ تحویل مهمان در جریان: {len(GUEST_INFLIGHT)}",
         f"⬇️ دانلود فعال: {len(ACTIVE)}",
@@ -1702,6 +2298,109 @@ async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🔒 فقط مدیر.")
         return
     await update.message.reply_text(panel_text())
+
+
+async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/stats [<uid>|disk] — usage report (admin only)."""
+    if not is_owner(update):
+        await update.message.reply_text("🔒 فقط مدیر.")
+        return
+    arg = (ctx.args[0] if ctx.args else "").strip()
+    if arg.lower() in ("disk", "فضا", "دیسک"):
+        await update.message.reply_text(disk_report_text())
+        return
+    target = parse_user_id(arg) if arg else None
+    if target is not None:
+        await update.message.reply_text(usage_detail_text(target))
+        return
+    await update.message.reply_text(usage_summary_text())
+
+
+async def cmd_mystats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Everyone may see their own usage and remaining budget."""
+    user = update.effective_user
+    if user is None:
+        return
+    await update.message.reply_text(usage_detail_text(user.id))
+
+
+async def cmd_limit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/limit [<uid> [off|light|medium|strict|custom <day> <mb> <sec>|show]]"""
+    if not is_owner(update):
+        await update.message.reply_text("🔒 فقط مدیر.")
+        return
+    args = list(ctx.args or [])
+    if not args:
+        await update.message.reply_text(
+            "⏱ محدودیت کاربران — یکی رو انتخاب کن:", reply_markup=limits_kb())
+        return
+    target = parse_user_id(args[0])
+    if target is None:
+        await update.message.reply_text("❌ شناسهٔ عددی نامعتبره. مثال: /limit 123456789 medium")
+        return
+    if target == ALLOWED_USER_ID and not LIMIT_ADMIN:
+        await update.message.reply_text(
+            "👑 مدیر اصلی از محدودیت معاف است "
+            "(برای اعمال، XD_LIMIT_ADMIN=1 را ست کن).")
+        return
+    what = (args[1].lower() if len(args) > 1 else "show")
+    if what == "show":
+        await update.message.reply_text(usage_detail_text(target))
+        return
+    if what == "custom":
+        if len(args) < 5:
+            await update.message.reply_text(
+                "مثال: /limit 123456789 custom 10 100 30\n"
+                "(روزانه، مگابایت، ثانیه بین درخواست‌ها)")
+            return
+        try:
+            day, mb, cd = (int(args[2]), int(args[3]), int(args[4]))
+        except ValueError:
+            await update.message.reply_text("❌ عدد نامعتبر.")
+            return
+        hour = max(1, min(day, 10))
+        set_limit(target, "custom", {"hour": hour, "day": day,
+                                     "mb_day": mb, "cooldown": cd})
+        await update.message.reply_text(
+            f"✅ محدودیت سفارشی برای {target}: روزانه {day} · "
+            f"{mb}MB · cooldown {cd}s · ساعتی {hour}")
+        return
+    if what not in LIMIT_PRESETS:
+        await update.message.reply_text(
+            "پریست‌ها: " + " · ".join(LIMIT_PRESETS) + " · custom")
+        return
+    set_limit(target, what)
+    await update.message.reply_text(
+        f"✅ محدودیت {target}: {PRESET_LABELS.get(what, what)}")
+
+
+async def cmd_resetusage(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/resetusage <uid|all> — zero the counters (the policy stays)."""
+    if not is_owner(update):
+        await update.message.reply_text("🔒 فقط مدیر.")
+        return
+    arg = (ctx.args[0] if ctx.args else "").strip().lower()
+    if not arg:
+        await update.message.reply_text("مثال: /resetusage 123456789 یا /resetusage all")
+        return
+    with USAGE_LOCK:
+        if arg == "all":
+            USAGE["users"].clear()
+            _ATTEMPTS.clear()
+            msg = "✅ آمار همهٔ کاربران صفر شد."
+        else:
+            target = parse_user_id(arg)
+            if target is None:
+                await update.message.reply_text("❌ شناسهٔ نامعتبر.")
+                return
+            USAGE["users"].pop(_ukey(target), None)
+            _ATTEMPTS.pop(_ukey(target), None)
+            msg = f"✅ آمار {target} صفر شد."
+        try:
+            _save_state(USAGE_FILE, USAGE)
+        except Exception as e:
+            log.warning("usage.json reset failed: %s", e)
+    await update.message.reply_text(msg)
 
 
 async def cmd_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1825,6 +2524,68 @@ async def on_panel_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if action == "status":
         await q.answer()
         await q.message.reply_text(status_text())
+        return
+
+    if action == "panel":
+        await q.answer()
+        try:
+            await q.message.edit_text(panel_text(), reply_markup=panel_kb())
+        except TelegramError:
+            await q.message.reply_text(panel_text(), reply_markup=panel_kb())
+        return
+
+    if action == "stats":
+        await q.answer()
+        await q.message.reply_text(usage_summary_text())
+        return
+
+    if action == "disk":
+        await q.answer()
+        await q.message.reply_text(disk_report_text())
+        return
+
+    if action == "limits":
+        await q.answer()
+        await q.message.reply_text(
+            "⏱ برای هر کاربر یک سطح انتخاب کن:", reply_markup=limits_kb())
+        return
+
+    if action == "lim":
+        target = parse_user_id(parts[2]) if len(parts) > 2 else None
+        if target is None:
+            await q.answer("شناسهٔ نامعتبر", show_alert=True)
+            return
+        await q.answer()
+        await q.message.reply_text(usage_detail_text(target),
+                                   reply_markup=limit_user_kb(target))
+        return
+
+    if action == "ustat":
+        target = parse_user_id(parts[2]) if len(parts) > 2 else None
+        if target is None:
+            await q.answer("شناسهٔ نامعتبر", show_alert=True)
+            return
+        await q.answer()
+        await q.message.reply_text(usage_detail_text(target),
+                                   reply_markup=limit_user_kb(target))
+        return
+
+    if action == "set":
+        target = parse_user_id(parts[2]) if len(parts) > 2 else None
+        preset = parts[3] if len(parts) > 3 else ""
+        if target is None or preset not in LIMIT_PRESETS:
+            await q.answer("درخواست نامعتبر", show_alert=True)
+            return
+        if target == ALLOWED_USER_ID and not LIMIT_ADMIN:
+            await q.answer("👑 مدیر اصلی معاف است", show_alert=True)
+            return
+        set_limit(target, preset)
+        await q.answer(f"ثبت شد: {PRESET_LABELS.get(preset, preset)}")
+        try:
+            await q.message.edit_text(usage_detail_text(target),
+                                      reply_markup=limit_user_kb(target))
+        except TelegramError:
+            pass
         return
 
     await q.answer()
@@ -2095,15 +2856,29 @@ def _guest_fetch(url: str, note: str) -> dict:
     xm = X_URL_RE.search(url or "")
     if xm:
         tid = xm.group(1)
-        photos, videos = x_media_urls(tid)
+        # Merge the tweet's own media with the author's continuation chain so a
+        # slide post is announced with its FULL slide count, not just slide 1.
+        items = x_media_items(tid)
+        seen = {i["url"] for i in items}
+        for it in x_thread_media_items(tid):
+            if it["url"] not in seen:
+                seen.add(it["url"])
+                items.append(it)
+        photos = [i for i in items if i["type"] == "photo"]
+        videos = [i for i in items if i["type"] == "video"]
         if photos:
             cap = own or sanitize_caption(x_tweet_caption(tid))
             selfrep = x_self_reply_continuation(tid)
             if selfrep:
                 cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
-            return {"kind": "photo", "url": photos[0],
+            work = {"kind": "photo", "url": photos[0]["url"],
                     "source_url": url,
                     "caption": _link_safe_truncate(cap)}
+            if len(items) > 1:
+                # Guest replies hold one media item only — the caller stacks
+                # these into a single mosaic grid instead of dropping slides.
+                work["items"] = items
+            return work
         variant = _pick_x_video_variant(x_video_variants(tid))
         if variant:
             cap = own or sanitize_caption(x_tweet_caption(tid))
@@ -2548,7 +3323,7 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
 
 async def _guest_deliver(ctx, url: str, note: str,
                          inline_message_id: str | None,
-                         reply_markup=None) -> None:
+                         reply_markup=None, uid=None) -> None:
     """Background: resolve a public stream URL and upgrade the inline reply.
 
     This reply is the ONLY place guest content ever appears on its own.
@@ -2558,6 +3333,7 @@ async def _guest_deliver(ctx, url: str, note: str,
     """
     key = cache_key(url)
     GUEST_INFLIGHT.add(key)
+    note_run_start(uid)
     try:
         await _guest_edit(ctx, inline_message_id,
                           "⏳ دارم آماده‌اش می‌کنم…",
@@ -2600,6 +3376,7 @@ async def _guest_deliver(ctx, url: str, note: str,
             reply_markup=reply_markup)
     finally:
         GUEST_INFLIGHT.discard(key)
+        note_run_end(uid)
 
 
 async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2633,6 +3410,12 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     GUEST_LAST[user.id] = now
 
+    allowed, why, _retry = rate_status(user.id)
+    if not allowed:
+        await _guest_reply(ctx, msg, why)
+        return
+    note_attempt(user.id)
+
     url, raw = guest_source(msg)
     if not url:
         await _guest_reply(
@@ -2650,6 +3433,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             try:
                 await ctx.bot.answer_guest_query(msg.guest_query_id, cached)
                 log.info("guest reply: cached %s -> chat %s", url, msg.chat.id)
+                record_usage(user.id, "guest", 0, name=user.full_name or "")
                 return
             except TelegramError as exc:
                 log.info("guest cached result rejected, using link: %s", exc)
@@ -2683,6 +3467,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ),
     )
     log.info("guest reply: deep link %s -> chat %s", url, msg.chat.id)
+    record_usage(user.id, "guest", 0, name=user.full_name or "")
 
     # Exactly ONE answerGuestQuery per mention — everything after this point
     # happens in the background: resolve a public stream URL and upgrade this
@@ -2694,7 +3479,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     _spawn(_guest_deliver(ctx, url, note,
                           getattr(sent, "inline_message_id", None),
-                          reply_markup))
+                          reply_markup, user.id))
 
 
 async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2714,6 +3499,8 @@ async def on_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ── Link handling (shared by direct messages and guest deep links) ──────
 async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
+        return
+    if not await rate_gate(update):
         return
     await handle_link(update, ctx, update.message.text or "")
 
@@ -2776,7 +3563,9 @@ async def handle_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str)
 async def do_ig_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE, username: str):
     """Download and send an Instagram user's profile picture."""
     chat_id = update.effective_chat.id
+    uid, uname = actor_of(update)
     ACTIVE.add(chat_id)
+    note_run_start(uid)
     wait_msg = None
     path = None
     try:
@@ -2792,6 +3581,8 @@ async def do_ig_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE, username
             await update.effective_chat.send_photo(
                 photo=fh, caption=f"👤 @{username} — عکس پروفایل"
             )
+        record_usage(uid, "profile", os.path.getsize(path) if path else 0,
+                     name=uname)
         try:
             await wait_msg.delete()
         except Exception:
@@ -2810,11 +3601,14 @@ async def do_ig_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE, username
             except Exception:
                 pass
         ACTIVE.discard(chat_id)
+        note_run_end(uid)
 
 
 async def on_dp(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/dp <username> یا /dp <لینک پروفایل> → عکس پروفایل اینستاگرام"""
     if not is_allowed(update):
+        return
+    if not await rate_gate(update):
         return
     text = (update.message.text or "").split(maxsplit=1)
     arg = text[1].strip() if len(text) > 1 else ""
@@ -2869,24 +3663,73 @@ async def send_x_thread_text(update: Update, chat_id: int, body: str,
     return sent
 
 
+def _x_all_items(tweet_id: str) -> list[dict]:
+    """Every slide of a post: the tweet's own media + the author's thread."""
+    items = x_media_items(tweet_id)
+    seen = {i["url"] for i in items}
+    for it in x_thread_media_items(tweet_id):
+        if it["url"] not in seen:
+            seen.add(it["url"])
+            items.append(it)
+    return items
+
+
 async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: str,
                       user_caption: str = ""):
-    """Fetch all photos of an X post and send them as one media group.
-    Caption priority: text the user sent with the link > post text (fxtwitter)."""
+    """Deliver EVERY slide of an X post — photos and videos, in post order.
+
+    A slide post is usually one tweet with a ``media.all`` list; sometimes the
+    author continues the carousel in their own self-replies. Both are merged so
+    no slide is silently dropped. Caption priority: user's note > post text."""
     chat_id = update.effective_chat.id
+    uid, uname = actor_of(update)
     ACTIVE.add(chat_id)
+    note_run_start(uid)
     wait_msg = None
     tmpdir = None
     try:
         wait_msg = await update.message.reply_text("🐦 در حال بررسی پست X...")
-        photos, videos = await asyncio.to_thread(x_media_urls, tweet_id)
-        if not photos and videos and mode_of(chat_id) == "pro":
-            # Pro mode: don't auto-pick — ask quality first (variants are height-capped).
-            await wait_msg.delete()
-            await ask_quality(update, f"x:{tweet_id}", user_caption=user_caption,
-                              kind="xvideo", tweet_id=tweet_id)
+        items = await asyncio.to_thread(_x_all_items, tweet_id)
+        photos = [i for i in items if i["type"] == "photo"]
+        videos = [i for i in items if i["type"] == "video"]
+        if not items:
+            # Text-only post (or private/deleted): deliver the post text + signature line.
+            # If it's a continuation thread (author's self-replies), try to merge all
+            # discrete tweets into one text via threadreaderapp.
+            author = await asyncio.to_thread(x_tweet_author, tweet_id)
+            thread = await asyncio.to_thread(x_thread_texts, tweet_id)
+            post_text = sanitize_caption(await asyncio.to_thread(x_tweet_caption, tweet_id))
+            own = user_note(user_caption)
+            if thread:
+                # Signature goes at the end of the merged thread (last chunk) — pro only.
+                body = "\n\n".join(thread)
+                await wait_msg.delete()
+                sent_msgs = await send_x_thread_text(update, chat_id, body, own, author)
+                if mode_of(chat_id) == "pro":
+                    try:
+                        await sent_msgs[-1].edit_reply_markup(
+                            reply_markup=await add_share(update, sent_msgs, "thread"))
+                    except Exception:
+                        log.exception("share kb attach failed")
+                return
+            if post_text:
+                wait_msg = await wait_msg.edit_text(
+                    "\n".join(_sig_parts(own or post_text, author,
+                                         mode_of(chat_id) == "pro")))
+                if mode_of(chat_id) == "pro":
+                    kb = await add_share(update, wait_msg, "text")
+                    wait_msg = await wait_msg.edit_reply_markup(reply_markup=kb)
+            else:
+                await wait_msg.edit_text(
+                    "❌ این پست ویدیو یا عکسی نداره (پست خصوصی/حذف‌شده یا API در دسترس نیست).")
             return
-        if not photos and videos:
+        if not photos and len(videos) == 1:
+            if mode_of(chat_id) == "pro":
+                # Pro mode: don't auto-pick — ask quality first (variants are height-capped).
+                await wait_msg.delete()
+                await ask_quality(update, f"x:{tweet_id}", user_caption=user_caption,
+                                  kind="xvideo", tweet_id=tweet_id)
+                return
             # Quick mode / fallback: download the best size-fitting variant from twimg.
             await wait_msg.edit_text("🎬 ویدیوی X — ⏳ در حال دانلود...")
             path, err = await asyncio.to_thread(download_x_video, tweet_id)
@@ -2918,54 +3761,21 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
                     await sent.edit_reply_markup(reply_markup=await add_share(update, sent, "media"))
                 except Exception:
                     log.exception("share kb attach failed")
+            record_usage(uid, "video", size, name=uname)
             try:
                 await wait_msg.delete()
             except Exception:
                 pass
             os.remove(path)
             return
-        if not photos:
-            # Text-only post (or private/deleted): deliver the post text + signature line.
-            # If it's a continuation thread (author's self-replies), try to merge all
-            # discrete tweets into one text via threadreaderapp.
-            author = await asyncio.to_thread(x_tweet_author, tweet_id)
-            thread = await asyncio.to_thread(x_thread_texts, tweet_id)
-            post_text = sanitize_caption(await asyncio.to_thread(x_tweet_caption, tweet_id))
-            own = user_note(user_caption)
-            if thread:
-                # Signature goes at the end of the merged thread (last chunk) — pro only.
-                body = "\n\n".join(thread)
-                await wait_msg.delete()
-                sent_msgs = await send_x_thread_text(update, chat_id, body, own, author)
-                if mode_of(chat_id) == "pro":
-                    try:
-                        await sent_msgs[-1].edit_reply_markup(
-                            reply_markup=await add_share(update, sent_msgs, "thread"))
-                    except Exception:
-                        log.exception("share kb attach failed")
-                return
-            if post_text:
-                # Blank line between the caption and the 📬 line (pro).
-                # Edit FIRST (updates wait_msg), then snapshot for share —
-                # evaluating add_share inside the edit_text() args would capture
-                # the pre-edit placeholder text instead of the post itself.
-                # edit_text returns the UPDATED Message object (the old variable
-                # keeps the placeholder text) — must rebind before snapshotting.
-                wait_msg = await wait_msg.edit_text(
-                    "\n".join(_sig_parts(own or post_text, author,
-                                         mode_of(chat_id) == "pro")))
-                if mode_of(chat_id) == "pro":
-                    kb = await add_share(update, wait_msg, "text")
-                    wait_msg = await wait_msg.edit_reply_markup(reply_markup=kb)
-            else:
-                await wait_msg.edit_text(
-                    "❌ این پست ویدیو یا عکسی نداره (پست خصوصی/حذف‌شده یا API در دسترس نیست).")
-            return
-        total = len(photos)
-        await wait_msg.edit_text(f"🐦 {total} عکس پیدا شد — ⏳ در حال دانلود...")
-        paths, failed = await asyncio.to_thread(download_x_photos, photos)
-        if not paths:
-            await wait_msg.edit_text("❌ دانلود عکس‌ها شکست خورد (twimg در دسترس نیست).")
+        # ── album: photos and/or several videos, in post order ──
+        total = len(items)
+        kind_label = "عکس" if not videos else "اسلاید"
+        await wait_msg.edit_text(f"🐦 {total} {kind_label} پیدا شد — ⏳ در حال دانلود...")
+        tmpdir = tempfile.mkdtemp(prefix="xd-x-", dir=DOWNLOAD_DIR)
+        downloaded, failed = await asyncio.to_thread(download_x_items, items, tmpdir)
+        if not downloaded:
+            await wait_msg.edit_text("❌ دانلود اسلایدها شکست خورد (twimg در دسترس نیست).")
             return
         # Album caption: user's own note > post text from fxtwitter.
         post_text = sanitize_caption(await asyncio.to_thread(x_tweet_caption, tweet_id))
@@ -2986,39 +3796,26 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
                                               mode_of(chat_id) == "pro"))
         # Trim to the 1024-char caption cap without amputating a link mid-URL.
         album_caption = _link_safe_truncate(album_caption)
-        tmpdir = os.path.dirname(paths[0])
-        await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
+        action = (ChatAction.UPLOAD_VIDEO if videos else ChatAction.UPLOAD_PHOTO)
+        await ctx.bot.send_chat_action(chat_id, action)
 
-        # Telegram albums: max 10 items per send; send in chunks of 10.
-        group_msgs = []
-        for chunk_start in range(0, len(paths), TG_ALBUM_LIMIT):
-            chunk = paths[chunk_start:chunk_start + TG_ALBUM_LIMIT]
-            handles = [open(p, "rb") for p in chunk]
-            # PTB v22: InputMediaPhoto is immutable — caption must go in the constructor.
-            media = [
-                InputMediaPhoto(media=h, caption=(album_caption if i == 0 else None))
-                for i, h in enumerate(handles)
-            ]
-            try:
-                group_msgs.extend(await ctx.bot.send_media_group(chat_id, media))
-            finally:
-                for h in handles:
-                    h.close()
+        group_msgs = await _send_media_album(ctx, chat_id, downloaded, album_caption)
         if group_msgs and mode_of(chat_id) == "pro":
             try:
                 await group_msgs[-1].edit_reply_markup(
                     reply_markup=await add_share(update, group_msgs, "album"))
             except Exception:
                 log.exception("share kb attach failed")
-        failed_note = f"\n⚠️ {failed} عکس دانلود نشد." if failed else ""
+        record_usage(uid, "album",
+                     sum(os.path.getsize(it["path"]) for it in downloaded
+                         if os.path.isfile(it["path"])), name=uname)
         try:
             await wait_msg.delete()
         except Exception:
             pass
-        # Photo posts: self-reply continuations are already merged into the single
-        # album_caption above. No extra continuation messages sent.
         if failed:
-            await update.message.reply_text(f"✅ عکسها ارسال شد.{failed_note}")
+            await update.message.reply_text(
+                f"✅ ارسال شد — ⚠️ {failed} اسلاید دانلود نشد.")
     except Exception as e:
         log.exception("x photos failed")
         try:
@@ -3030,10 +3827,14 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
         if tmpdir:
             cleanup_dir(tmpdir)
         ACTIVE.discard(chat_id)
+        note_run_end(uid)
 
 
 async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None):
-    """Send downloaded {"path","type"} items as one album (≤10/group) or one media."""
+    """Send downloaded {"path","type"} items as one album (≤10/group) or one media.
+
+    If Telegram refuses a group (one bad rendition is enough), the chunk is
+    re-sent item by item so a single broken slide can't swallow the rest."""
     sent_all = []
     for start in range(0, len(items), TG_ALBUM_LIMIT):
         chunk = items[start:start + TG_ALBUM_LIMIT]
@@ -3049,6 +3850,7 @@ async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None
             sent_all.append(msg)
             continue
         handles, media = [], []
+        grouped = False
         try:
             for i, it in enumerate(chunk):
                 fh = open(it["path"], "rb")
@@ -3060,9 +3862,29 @@ async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None
                     media.append(InputMediaVideo(
                         media=fh, caption=cap, supports_streaming=True))
             sent_all.extend(await ctx.bot.send_media_group(chat_id, media))
+            grouped = True
+        except TelegramError as exc:
+            log.info("album group failed (%s) — falling back to single sends", exc)
         finally:
             for fh in handles:
                 fh.close()
+        if grouped:
+            continue
+        # Per-item fallback: keep good slides, skip only the broken one.
+        for i, it in enumerate(chunk):
+            cap = caption if (start == 0 and i == 0) else None
+            try:
+                with open(it["path"], "rb") as fh:
+                    if it["type"] == "photo":
+                        msg = await ctx.bot.send_photo(
+                            chat_id, photo=fh, caption=cap)
+                    else:
+                        msg = await ctx.bot.send_video(
+                            chat_id, video=fh, caption=cap,
+                            supports_streaming=True)
+                sent_all.append(msg)
+            except Exception as e:  # noqa: BLE001 - next slide still goes out
+                log.warning("album item %d send failed: %s", start + i, e)
     return sent_all
 
 
@@ -3070,7 +3892,9 @@ async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
                      user_caption: str = ""):
     """Instagram /p/ post: single photo, single video, or a carousel album."""
     chat_id = update.effective_chat.id
+    uid, uname = actor_of(update)
     ACTIVE.add(chat_id)
+    note_run_start(uid)
     wait_msg = None
     tmpdir = None
     try:
@@ -3115,6 +3939,9 @@ async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
                     reply_markup=await add_share(update, sent, "album"))
             except Exception:
                 log.exception("share kb attach failed")
+        record_usage(uid, "ig",
+                     sum(os.path.getsize(p["path"]) for p in paths
+                         if os.path.isfile(p["path"])), name=uname)
         try:
             await wait_msg.delete()
         except Exception:
@@ -3132,13 +3959,16 @@ async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         if tmpdir:
             cleanup_dir(tmpdir)
         ACTIVE.discard(chat_id)
+        note_run_end(uid)
 
 
 async def do_yt_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: str,
                      user_caption: str = ""):
     """YouTube community post: send its images (single photo or album)."""
     chat_id = update.effective_chat.id
+    uid, uname = actor_of(update)
     ACTIVE.add(chat_id)
+    note_run_start(uid)
     wait_msg = None
     tmpdir = None
     try:
@@ -3168,6 +3998,9 @@ async def do_yt_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: st
                     reply_markup=await add_share(update, sent, "album"))
             except Exception:
                 log.exception("share kb attach failed")
+        record_usage(uid, "ytpost",
+                     sum(os.path.getsize(p["path"]) for p in paths
+                         if os.path.isfile(p["path"])), name=uname)
         try:
             await wait_msg.delete()
         except Exception:
@@ -3185,6 +4018,7 @@ async def do_yt_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: st
         if tmpdir:
             cleanup_dir(tmpdir)
         ACTIVE.discard(chat_id)
+        note_run_end(uid)
 
 
 async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: str,
@@ -3192,7 +4026,9 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
                           user_caption: str = ""):
     """Pro-mode X video after quality choice: capped download, caption + author."""
     chat_id = update.effective_chat.id
+    uid, uname = actor_of(update)
     ACTIVE.add(chat_id)
+    note_run_start(uid)
     wait_msg = None
     path = None
     try:
@@ -3254,6 +4090,7 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
         except Exception:
             log.exception("share kb attach failed")
         remember_file(f"https://x.com/i/status/{tweet_id}", sent)
+        record_usage(uid, "video", size, name=uname)
         try:
             await wait_msg.delete()
         except Exception:
@@ -3271,10 +4108,13 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
             try: os.remove(path)
             except Exception: pass
         ACTIVE.discard(chat_id)
+        note_run_end(uid)
 
 
 async def on_mp3(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(update):
+        return
+    if not await rate_gate(update):
         return
     url = extract_url(update.message.text or "")
     if not url:
@@ -3311,8 +4151,10 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
                       quality: str, edit_msg_id: int | None = None,
                       user_caption: str = ""):
     chat_id = update.effective_chat.id
+    uid, uname = actor_of(update)
     audio_only = quality == "audio"
     ACTIVE.add(chat_id)
+    note_run_start(uid)
     label = "🎵 صدا" if audio_only else f"🎬 {quality}"
     wait_msg = None
     try:
@@ -3390,6 +4232,8 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
             except Exception:
                 log.exception("share kb attach failed")
         remember_file(url, sent)
+        record_usage(uid, "audio" if audio_only else
+                     ("photo" if is_image else "video"), size, name=uname)
         try:
             await wait_msg.delete()
         except Exception:
@@ -3403,6 +4247,7 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
             pass
     finally:
         ACTIVE.discard(chat_id)
+        note_run_end(uid)
 
 
 def main():
@@ -3426,6 +4271,11 @@ def main():
     app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("whoami", cmd_whoami))
+    # ── usage stats + per-user rate limits ──
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("mystats", cmd_mystats))
+    app.add_handler(CommandHandler("limit", cmd_limit))
+    app.add_handler(CommandHandler("resetusage", cmd_resetusage))
     app.add_handler(CallbackQueryHandler(on_panel_cb, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_quality_pick, pattern=r"^q:"))
     app.add_handler(CallbackQueryHandler(on_share, pattern=r"^share:"))
