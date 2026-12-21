@@ -31,8 +31,6 @@ Access control: the admin (ALLOWED_USER_ID) plus every user added from the
 
 import asyncio
 import glob
-import importlib
-import io
 from itertools import count
 import json
 import logging
@@ -1126,61 +1124,60 @@ def _quote_append(base: str | None, add: str) -> str:
     return (base + "\n\n" + add) if base else add
 
 
-def _http_image(url: str, *, headers: dict | None = None):
-    """Best-effort fetch of an avatar / thumbnail as a PIL image."""
-    if not url:
-        return None
-    try:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": BROWSER_UA, **(headers or {})})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return Image.open(io.BytesIO(r.read())).convert("RGBA")
-    except Exception as exc:  # noqa: BLE001
-        log.info("quote card image fetch failed (%s): %s", url, exc)
-        return None
+def _quote_photo_keys(quote: dict) -> tuple[str, list[str]]:
+    """Quote tweet id + photo media keys used to pull its images.
 
-
-def _load_quote_render():
-    """Import assets/quote_render.py by path (no package dependency)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "assets", "quote_render.py")
-    spec = importlib.util.spec_from_file_location("xd_quote_render", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def render_quote_card(quote: dict, out_path: str) -> bool:
-    """Render one quoted tweet to a JPEG at ``out_path``. True on success.
-
-    Failures are logged (full traceback) and reported False so the caller
-    keeps delivering the main tweet with a short note instead.
+    fxtwitter serves tweet photos as ready-made JPEG cards at
+    ``https://mosaic.fxtwitter.com/jpeg/<id>/<key>/<key>/...`` — no local
+    image renderer, fonts or Pillow needed. One key per photo.
     """
-    try:
-        from PIL import Image
-        qr = _load_quote_render()
-    except Exception:
-        log.exception("quote renderer unavailable")
-        return False
-    author = quote.get("author") or {}
-    avatar = _http_image(author.get("avatar_url") or "")
-    thumb_url = None
+    tid = str(quote.get("id") or "").strip()
     media = quote.get("media") or {}
-    for m in (media.get("all") or media.get("photos") or []):
-        if isinstance(m, dict) and m.get("type") == "photo" and m.get("url"):
-            thumb_url = m["url"]
-            break
-    thumb = _http_image(thumb_url) if thumb_url else None
+    entries = media.get("all") or media.get("photos") or []
+    keys = []
+    for m in entries:
+        if not isinstance(m, dict) or m.get("type") != "photo":
+            continue
+        url = m.get("url") or ""
+        key = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1].split(".")[0]
+        if key and re.fullmatch(r"[A-Za-z0-9_-]+", key):
+            keys.append(key)
+    return tid, keys
+
+
+def fetch_quote_card(quote: dict, out_path: str) -> bool:
+    """Save the quoted tweet's photos as one JPEG at ``out_path``.
+
+    Uses fxtwitter's mosaic (tweet-images) endpoint directly. Returns False
+    when the quote has no photos or the fetch fails; the caller still sends
+    the main tweet and a short note instead.
+    """
+    tid, keys = _quote_photo_keys(quote)
+    if not tid or not keys:
+        log.info("quote card skipped: no tweet id or photos for %s",
+                 quote.get("id"))
+        return False
+    url = ("https://mosaic.fxtwitter.com/jpeg/" + tid + "/"
+           + "/".join(keys[:6]))
     try:
-        img = qr.render_quote(quote, avatar_img=avatar, thumb_img=thumb)
-    except Exception:
-        log.exception("quote card render failed")
+        req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=45) as r:
+            data = r.read()
+    except Exception as exc:  # noqa: BLE001
+        log.info("quote card fetch failed (%s): %s", url, exc)
+        return False
+    if not data.startswith(b"\xff\xd8\xff"):
+        log.info("quote card fetch returned non-JPEG (%s, %d bytes)",
+                 url, len(data))
         return False
     try:
-        img.convert("RGB").save(out_path, "JPEG", quality=88)
+        tmp = out_path + ".part"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, out_path)
         return True
-    except Exception:
-        log.exception("quote card save failed")
+    except Exception as exc:  # noqa: BLE001
+        log.info("quote card save failed (%s): %s", out_path, exc)
         return False
 
 
@@ -1208,13 +1205,13 @@ async def _send_quote_after(ctx, chat_id: int, tweet_id: str) -> None:
     card_dir = tempfile.mkdtemp(prefix="xd-quote-")
     card = os.path.join(card_dir, "quote.jpg")
     try:
-        ok = await asyncio.to_thread(render_quote_card, qquote, card)
+        ok = await asyncio.to_thread(fetch_quote_card, qquote, card)
     except Exception:  # noqa: BLE001
-        log.exception("quote card build failed for %s", tweet_id)
+        log.exception("quote card fetch failed for %s", tweet_id)
         ok = False
     if not ok:
-        # No image renderer on this host (Pillow/fonts missing)? Send the
-        # quote as text so it still reaches PV — the card can render later.
+        # Quoted tweet has no photo (or fxtwitter mosaic failed): still let
+        # the quote reach PV as a short text note instead of silence.
         try:
             author = qquote.get("author") or {}
             name = author.get("name") or ""
@@ -3400,10 +3397,10 @@ async def _guest_mosaic_deliver(ctx, inline_message_id: str | None, work: dict,
         stills = await asyncio.to_thread(_mosaic_stills, items, tmpdir)
         if work.get("qstate") == "ok" and work.get("quote"):
             qcard = os.path.join(tmpdir, "quote.jpg")
-            if await asyncio.to_thread(render_quote_card, work["quote"],
+            if await asyncio.to_thread(fetch_quote_card, work["quote"],
                                        qcard):
                 stills.append(qcard)
-                log.info("mosaic: quote card added as a cell")
+                log.info("mosaic: quote image added as a cell")
         if len(stills) < 2:
             log.info("mosaic: only %d usable slide(s)", len(stills))
             return False

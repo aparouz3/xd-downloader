@@ -1337,9 +1337,9 @@ def test_quote_helpers():
 
 def test_guest_mosaic_includes_quote():
     """Photos + quote in guest mode => quote card becomes a mosaic cell."""
-    orig_fetch, orig_stills, orig_compose, orig_publish = (
+    orig_fetch, orig_stills, orig_compose, orig_publish, orig_qcard = (
         bot._guest_fetch, bot._mosaic_stills, bot._compose_mosaic,
-        bot.publish_public_file)
+        bot.publish_public_file, bot.fetch_quote_card)
     seen = {}
     try:
         bot.GUEST_DELIVER = True
@@ -1350,9 +1350,17 @@ def test_guest_mosaic_includes_quote():
                       {"type": "photo", "url": "https://cdn.example/1.jpg"}],
             "caption": "متن پست اصلی",
             "qstate": "ok",
-            "quote": {"author": {"screen_name": "ali", "name": "Ali"},
-                      "text": "سلام% unおめでとう", "media": {"all": []}},
+            "quote": {"id": "1946729843485508000",
+                      "author": {"screen_name": "ali", "name": "Ali"},
+                      "text": "سلام% unおめでとう",
+                      "media": {"all": [{
+                          "type": "photo", "id": "1946729826708242432",
+                          "url": "https://pbs.twimg.com/media/GwQsdpKaQAA5CBK.jpg?name=orig"}]}},
         }
+
+        def fake_fetch_card(quote, out_path):
+            open(out_path, "wb").write(b"QJPEG")
+            return True
 
         def fake_stills(items, tmpdir):
             seen["n"] = len(items)
@@ -1369,6 +1377,7 @@ def test_guest_mosaic_includes_quote():
         bot._mosaic_stills = fake_stills
         bot._compose_mosaic = fake_compose
         bot.publish_public_file = fake_publish
+        bot.fetch_quote_card = fake_fetch_card
         fake = DeliverBot()
         bot.GUEST_LAST.clear()
 
@@ -1391,6 +1400,7 @@ def test_guest_mosaic_includes_quote():
         bot._mosaic_stills = orig_stills
         bot._compose_mosaic = orig_compose
         bot.publish_public_file = orig_publish
+        bot.fetch_quote_card = orig_qcard
         bot.GUEST_DELIVER = False
         bot.GUEST_INFLIGHT.clear(); bot.FILE_CACHE.clear()
 
@@ -1764,6 +1774,24 @@ def test_oversize_download_ladder():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_quote_photo_keys():
+    """Quote photo keys: photos extracted, videos ignored, empty tolerated."""
+    check("photo keys extracted", bot._quote_photo_keys({
+        "id": "123456789",
+        "media": {"all": [
+            {"type": "photo",
+             "url": "https://pbs.twimg.com/media/Abc123_def.jpg?name=orig"},
+            {"type": "video", "url": "https://video.twimg.com/x.mp4"},
+            {"type": "photo", "url": "https://pbs.twimg.com/media/ZZ-9.jpg"},
+        ]}}) == ("123456789", ["Abc123_def", "ZZ-9"]))
+    check("no media", bot._quote_photo_keys({"id": "1"}) == ("1", []))
+    check("empty quote", bot._quote_photo_keys({}) == ("", []))
+    check("photos-only list works", bot._quote_photo_keys({
+        "id": "42", "media": {"photos": [
+            {"type": "photo", "url": "https://pbs.twimg.com/media/PQ1.jpg"}]}}
+    ) == ("42", ["PQ1"]))
+
+
 for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
@@ -1774,7 +1802,8 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_stats_command_handling, test_app_wiring,
            test_start_redeem, test_start_gate_for_strangers,
            test_quote_state, test_quote_helpers,
-           test_guest_mosaic_includes_quote, test_guest_video_quote_note]:
+           test_guest_mosaic_includes_quote, test_guest_video_quote_note,
+           test_quote_photo_keys]:
     print("\n--", fn.__name__)
     fn()
 
