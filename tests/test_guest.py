@@ -1236,6 +1236,69 @@ def test_x_slides_and_usage_limits():
         shutil.rmtree(state_dir, ignore_errors=True)
 
 
+def test_stats_command_handling():
+    # /stats must survive a missing bot_command entity (leading space/paste)
+    # and always produce a reply.
+    raw = mk_plain(OWNER, " /stats")
+    check("raw /stats has no command entity", not raw.message.entities)
+    check("RawStatsCommand catches /stats without entity",
+          bot.RawStatsCommand().filter(raw))
+    check("RawStatsCommand ignores other commands",
+          not bot.RawStatsCommand().filter(mk_plain(OWNER, "/start")))
+
+    msg = {
+        "message_id": 11,
+        "date": 1700000000,
+        "chat": {"id": OWNER, "type": "private"},
+        "from": {"id": OWNER, "is_bot": False, "first_name": "Owner"},
+        "text": "/stats",
+        "entities": [{"type": "bot_command", "offset": 0, "length": 6}],
+    }
+    cmd = Update.de_json({"update_id": 78, "message": msg}, BOT)
+    handler = bot.CommandHandler("stats", bot.cmd_stats)
+    orig_bot_user = getattr(BOT, "_bot_user", None)
+    BOT._bot_user = SimpleNamespace(username="xdbot")
+    try:
+        check("CommandHandler still matches normal /stats",
+              bool(handler.check_update(cmd)))
+    finally:
+        BOT._bot_user = orig_bot_user
+
+    captured = []
+
+    class FakeMsg:
+        text = " /stats"
+
+        async def reply_text(self, text, **kw):
+            captured.append(text)
+
+    fake_msg = FakeMsg()
+    upd = SimpleNamespace(
+        effective_user=SimpleNamespace(id=OWNER),
+        effective_chat=SimpleNamespace(id=OWNER),
+        effective_message=fake_msg,
+        message=fake_msg,
+    )
+
+    async def scenario():
+        await bot.cmd_stats(upd, SimpleNamespace(args=None))
+        check("/stats replies with the usage summary",
+              len(captured) == 1 and "آمار مصرف" in captured[0])
+        captured.clear()
+        orig_dir = bot.DOWNLOAD_DIR
+        empty = tempfile.mkdtemp(prefix="xd_disk_")
+        try:
+            bot.DOWNLOAD_DIR = empty
+            await bot.cmd_stats(upd, SimpleNamespace(args=["disk"]))
+        finally:
+            bot.DOWNLOAD_DIR = orig_dir
+            shutil.rmtree(empty, ignore_errors=True)
+        check("/stats disk replies with the disk report",
+              len(captured) == 1 and "وضعیت دیسک" in captured[0])
+
+    run(scenario())
+
+
 def test_app_wiring():
     app = bot.Application.builder().token("123456:ABCDEF").build()
     if bot.GUEST_MODE:
@@ -1574,7 +1637,8 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_guest_carousel_album, test_x_video_duration_integer,
            test_x_slides_and_usage_limits,
            test_auto_quality_fallback, test_oversize_download_ladder,
-           test_multi_user, test_panel, test_media_posts, test_app_wiring,
+           test_multi_user, test_panel, test_media_posts,
+           test_stats_command_handling, test_app_wiring,
            test_start_redeem, test_start_gate_for_strangers]:
     print("\n--", fn.__name__)
     fn()

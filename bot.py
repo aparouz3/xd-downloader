@@ -109,6 +109,10 @@ for _c in _FFMPEG_CANDIDATES:
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
 )
+# httpx logs every getUpdates URL at INFO — which contains the bot token and
+# fills bot.log fast. Keep only warnings/errors from the HTTP layer.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("xd-bot")
 
 _COOKIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
@@ -2168,6 +2172,63 @@ def parse_user_id(text: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+class RawStatsCommand(filters.UpdateFilter):
+    """Catch /stats even when Telegram sent no bot_command entity.
+
+    Pasted text, a leading space or an odd client can produce a plain message
+    that CommandHandler refuses; before this fallback the bot stayed silent.
+    """
+
+    def filter(self, update: Update) -> bool:
+        msg = update.effective_message
+        return (
+            update.guest_message is None
+            and msg is not None
+            and bool(msg.text)
+            and re.match(r"^\s*/stats(?:@[A-Za-z0-9_]+)?(?:\s|$)",
+                         msg.text, re.IGNORECASE) is not None
+        )
+
+
+class UnknownCommand(filters.UpdateFilter):
+    """Any other slash-text that did not match a real command handler."""
+
+    def filter(self, update: Update) -> bool:
+        msg = update.effective_message
+        return (
+            update.guest_message is None
+            and msg is not None
+            and bool(msg.text)
+            and msg.text.lstrip().startswith("/")
+        )
+
+
+async def on_unknown_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_allowed(update):
+        return
+    msg = update.effective_message
+    user = update.effective_user
+    log.info("unhandled command text from uid=%s: %r",
+             user.id if user else None, (msg.text or "")[:120])
+    await msg.reply_text(
+        "دستور شناخته نشد. /help برای راهنما — آمار: /stats")
+
+
+async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
+    """Log handler exceptions (with context) and tell the owner."""
+    log.error("handler failed for update %s",
+              getattr(update, "update_id", "?"), exc_info=ctx.error)
+    try:
+        u = update if isinstance(update, Update) else None
+        if (u is not None and u.effective_user is not None
+                and u.effective_user.id == ALLOWED_USER_ID
+                and u.effective_message is not None):
+            await u.effective_message.reply_text(
+                "⚠️ خطا در پردازش پیام؛ جزئیات در bot.log ثبت شد.")
+    except Exception:
+        log.exception("error notice failed")
+
+
 class AwaitPanelInput(filters.UpdateFilter):
     """A plain text message from someone the panel is waiting on.
 
@@ -2300,20 +2361,43 @@ async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(panel_text())
 
 
+def _stats_arg(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> str:
+    """First argument of /stats, whether PTB parsed it as a command or not."""
+    args = getattr(ctx, "args", None)
+    if args:
+        return str(args[0]).strip()
+    msg = update.effective_message
+    text = (msg.text or "") if msg is not None else ""
+    parts = text.split()
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
 async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/stats [<uid>|disk] — usage report (admin only)."""
+    user = update.effective_user
+    chat = update.effective_chat
+    arg = _stats_arg(update, ctx)
+    log.info("/stats invoked by uid=%s chat=%s arg=%r",
+             user.id if user else None, chat.id if chat else None, arg)
     if not is_owner(update):
-        await update.message.reply_text("🔒 فقط مدیر.")
+        await update.effective_message.reply_text("🔒 فقط مدیر.")
         return
-    arg = (ctx.args[0] if ctx.args else "").strip()
-    if arg.lower() in ("disk", "فضا", "دیسک"):
-        await update.message.reply_text(disk_report_text())
-        return
-    target = parse_user_id(arg) if arg else None
-    if target is not None:
-        await update.message.reply_text(usage_detail_text(target))
-        return
-    await update.message.reply_text(usage_summary_text())
+    try:
+        if arg.lower() in ("disk", "فضا", "دیسک"):
+            text = disk_report_text()
+        else:
+            target = parse_user_id(arg) if arg else None
+            text = usage_detail_text(target) if target is not None else usage_summary_text()
+        await update.effective_message.reply_text(text)
+        log.info("/stats replied to uid=%s (%d chars)", user.id if user else None, len(text))
+    except Exception:
+        log.exception("/stats failed for uid=%s arg=%r",
+                      user.id if user else None, arg)
+        try:
+            await update.effective_message.reply_text(
+                "⚠️ خطا در ساخت آمار؛ جزئیات در bot.log ثبت شد.")
+        except Exception:
+            log.exception("/stats error notice could not be sent")
 
 
 async def cmd_mystats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -4276,6 +4360,10 @@ def main():
     app.add_handler(CommandHandler("mystats", cmd_mystats))
     app.add_handler(CommandHandler("limit", cmd_limit))
     app.add_handler(CommandHandler("resetusage", cmd_resetusage))
+    # Fallback for /stats sent without a bot_command entity (e.g. pasted with
+    # a leading space) so it is never silently dropped.
+    app.add_handler(MessageHandler(RawStatsCommand(), cmd_stats))
+    app.add_error_handler(on_error)
     app.add_handler(CallbackQueryHandler(on_panel_cb, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_quality_pick, pattern=r"^q:"))
     app.add_handler(CallbackQueryHandler(on_share, pattern=r"^share:"))
@@ -4297,6 +4385,9 @@ def main():
             on_link,
         )
     )
+    # Last resort: tell allowed users about slash text that matched nothing
+    # instead of dropping it silently (and log it for diagnosis).
+    app.add_handler(MessageHandler(UnknownCommand(), on_unknown_command))
     log.info(f"XD bot polling started (owner={ALLOWED_USER_ID}, guest={GUEST_MODE})")
     # Explicit allowed_updates: an earlier bare getUpdates() can otherwise leave
     # the bot's subscription stuck to a partial set, silently dropping messages.
