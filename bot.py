@@ -30,8 +30,10 @@ Access control: the admin (ALLOWED_USER_ID) plus every user added from the
 """
 
 import asyncio
-from itertools import count
 import glob
+import importlib
+import io
+from itertools import count
 import json
 import logging
 import os
@@ -55,6 +57,9 @@ from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                     InlineQueryResultCachedDocument)
 from telegram.constants import ChatAction
 from telegram.error import TelegramError
+import html
+import traceback
+
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -736,9 +741,87 @@ def quality_ladder(quality: str) -> list[str]:
     return QUALITY_ORDER[QUALITY_ORDER.index(quality) + 1:]
 
 
+# ── Error reporting (user-visible + safe, server-side full) ─────────────
+TG_MSG_LIMIT = 4096
+
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_BOT_TOKEN_RE = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b")
+_CRED_URL_RE = re.compile(r"(?i)(https?|socks5?h?)://[^/\s:@]+:[^/\s@]*@")
+_COOKIE_RE = re.compile(r"--cookies\b\s+\S+")
+_POSIX_PATH_RE = re.compile(
+    r"/(?:home|root|tmp|var|usr|opt|etc|mnt|srv|proc|www|sbin|bin|lib|lib64"
+    r"|boot|dev|run|media|snap|flatpak)(?:/[A-Za-z0-9._-]+)*/?")
+_IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+
+_STAGE_LABELS = {
+    "ytdlp-info": "استخراج اطلاعات",
+    "ytdlp-download": "دانلود",
+    "ffmpeg": "ادغام ffmpeg",
+    "telegram-upload": "ارسال به تلگرام",
+    "x-tweet": "پست X",
+    "yt-post": "پست یوتیوب",
+    "ig-post": "پست اینستاگرام",
+}
+
+
+def stage_label(stage: str) -> str:
+    return _STAGE_LABELS.get(stage, stage)
+
+
+def redact_text(s: str) -> str:
+    """Strip ANSI/control noise and remove secrets before anything is shown
+    to the user: bot token, credentialed URLs, cookies file, IPs, paths."""
+    if not s:
+        return ""
+    s = _ANSI_RE.sub("", s)
+    s = _BOT_TOKEN_RE.sub("<bot-token>", s)
+    s = _CRED_URL_RE.sub(
+        lambda m: m.group(0).split("://", 1)[0] + "://<user>:<pass>@", s)
+    s = _COOKIE_RE.sub("--cookies <cookies-file>", s)
+    s = _POSIX_PATH_RE.sub("<path>", s)
+    s = _IP_RE.sub("<ip>", s)
+    return s
+
+
+def explain_error(exc: Exception, stage: str, detail: str = "",
+                  limit: int = 1200) -> str:
+    """User-visible, HTML-safe failure text. Full traceback goes to bot.log
+    separately (log_failure); nothing here may carry a secret."""
+    etype = type(exc).__name__
+    body = detail or str(exc).strip() or repr(exc)
+    body = html.escape(redact_text(body), quote=False)
+    if len(body) > limit:
+        body = body[:limit].rstrip() + "…"
+    return "\n".join([
+        f"❌ خطا ({stage_label(stage)}):",
+        f"<b>نوع خطا:</b> {html.escape(etype)}",
+        f"<b>پیام:</b> {body}",
+    ])
+
+
+def log_failure(stage: str, exc: Exception, url: str = "",
+                extra: str = "") -> None:
+    """Full traceback to the server log. Server log keeps the raw detail."""
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    log.error("download %s failed%s%s\n%s", stage,
+              f" for {url}" if url else "",
+              f"\n{extra}" if extra else "", tb)
+
+
+class XDError(Exception):
+    """Failure carrying its stage + user-safe detail; never swallow silently."""
+
+    def __init__(self, stage: str, message: str, detail: str = ""):
+        super().__init__(message)
+        self.stage = stage
+        self.detail = detail
+
+
 # ── yt-dlp runner (blocking; runs in thread via asyncio.to_thread) ──────
-def run_ytdlp(url: str, quality: str, audio_only: bool) -> tuple[str | None, str | None, str]:
-    """Returns (local_path, error, post_caption)."""
+def run_ytdlp_detail(url: str, quality: str, audio_only: bool
+                     ) -> tuple[str | None, str | None, str]:
+    """(local_path, error, post_caption). Raises XDError with the real
+    yt-dlp stderr tail on failure instead of swallowing it."""
     out_template = os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s")
     cmd = [
         YTDLP,
@@ -764,11 +847,14 @@ def run_ytdlp(url: str, quality: str, audio_only: bool) -> tuple[str | None, str
     with DOWNLOAD_LOCK:
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        except subprocess.TimeoutExpired:
-            return None, "دانلود بیش از حد طول کشید (timeout)", ""
+        except subprocess.TimeoutExpired as exc:
+            raise XDError("ytdlp-download",
+                          "دانلود بیش از حد طول کشید (timeout)", str(exc) or "")
         if r.returncode != 0:
-            err = (r.stderr or "").strip().splitlines()
-            return None, (err[-1][:300] if err else "خطای نامشخص yt-dlp"), ""
+            lines = (r.stderr or "").strip().splitlines()
+            tail = lines[-1] if lines else ""
+            raise XDError("ytdlp-download", f"yt-dlp exit {r.returncode}",
+                          tail or "بدون پیام خطا")
 
         # newest file in download dir, touched within the last 15 min
         fresh = [
@@ -779,6 +865,16 @@ def run_ytdlp(url: str, quality: str, audio_only: bool) -> tuple[str | None, str
             return None, None, ""
         path = max(fresh, key=os.path.getmtime)
     return path, None, fetch_post_caption(url)
+
+
+def run_ytdlp(url: str, quality: str, audio_only: bool) -> tuple[str | None, str | None, str]:
+    """Returns (local_path, error, post_caption); failures are logged with a
+    full traceback and returned as an HTML-safe, redacted error string."""
+    try:
+        return run_ytdlp_detail(url, quality, audio_only)
+    except XDError as exc:
+        log_failure(exc.stage, exc, url)
+        return None, explain_error(exc, exc.stage, exc.detail), ""
 
 
 def fetch_post_meta(url: str) -> tuple[str, str]:
@@ -966,6 +1062,164 @@ AUTHOR_LINE_TMPL = "📬 @twitteology┆ {name}"
 def author_line(name: str) -> str:
     """Signature author line appended below captions (handle/emoji constant)."""
     return AUTHOR_LINE_TMPL.format(name=name.strip()) if name and name.strip() else ""
+
+# ── Quoted tweets ───────────────────────────────────────────────────────
+# The main tweet's own caption stays on the main media; a quote rides along
+# as a card (PV: its own photo; guest: a mosaic cell for photos, a text note
+# for video). Deleted / private quotes never block the main tweet.
+
+
+def _quote_state(tweet: dict | None) -> tuple[str, dict | None]:
+    """Classify one tweet's ``quote`` field.
+
+    ("none", None)      no quote attached
+    ("unavailable", q)  tombstone / stub quote (deleted or private)
+    ("ok", q)           usable quote object
+    """
+    q = (tweet or {}).get("quote")
+    if not isinstance(q, dict):
+        return "none", None
+    if (q.get("type") or "").lower() in ("tombstone", "unknown"):
+        return "unavailable", q
+    author = q.get("author") or {}
+    if not author.get("screen_name") and not (q.get("text") or "").strip():
+        return "unavailable", q
+    return "ok", q
+
+
+def x_quote_state(tweet_id: str) -> tuple[str, dict | None]:
+    """Look up an X post's quote state via fxtwitter; never raises."""
+    try:
+        data = fetch_x_tweet(tweet_id)
+    except Exception:  # noqa: BLE001 - best-effort enrichment only
+        log.exception("quote lookup failed for %s", tweet_id)
+        return "none", None
+    return _quote_state((data or {}).get("tweet") or {})
+
+
+def _quote_caption(quote: dict | None) -> str:
+    """Short attribution under a quote card."""
+    if not isinstance(quote, dict):
+        return "نقل قول"
+    author = quote.get("author") or {}
+    screen = author.get("screen_name") or ""
+    name = author.get("name") or ""
+    who = f"@{screen}" if screen else (name or "ناشناس")
+    return f"نقل قول از {who}"
+
+
+def _quote_text_note(quote: dict | None) -> str:
+    """One-line Persian note under a guest video that carries a quote."""
+    if not isinstance(quote, dict):
+        return "↪️ نقل قول این پست موجود نیست (حذف‌شده یا محتوای خصوصی)."
+    author = quote.get("author") or {}
+    screen = author.get("screen_name") or ""
+    name = author.get("name") or ""
+    who = f"@{screen}" if screen else (name or "ناشناس")
+    return (
+        f"↪️ این پست نقل قول از {who} دارد. "
+        f"تصویر نقل قول همراه با پست اصلی توی پیوی (دکمهٔ زیر)."
+    )
+
+
+def _quote_append(base: str | None, add: str) -> str:
+    return (base + "\n\n" + add) if base else add
+
+
+def _http_image(url: str, *, headers: dict | None = None):
+    """Best-effort fetch of an avatar / thumbnail as a PIL image."""
+    if not url:
+        return None
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": BROWSER_UA, **(headers or {})})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return Image.open(io.BytesIO(r.read())).convert("RGBA")
+    except Exception as exc:  # noqa: BLE001
+        log.info("quote card image fetch failed (%s): %s", url, exc)
+        return None
+
+
+def _load_quote_render():
+    """Import assets/quote_render.py by path (no package dependency)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "assets", "quote_render.py")
+    spec = importlib.util.spec_from_file_location("xd_quote_render", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def render_quote_card(quote: dict, out_path: str) -> bool:
+    """Render one quoted tweet to a JPEG at ``out_path``. True on success.
+
+    Failures are logged (full traceback) and reported False so the caller
+    keeps delivering the main tweet with a short note instead.
+    """
+    try:
+        from PIL import Image
+        qr = _load_quote_render()
+    except Exception:
+        log.exception("quote renderer unavailable")
+        return False
+    author = quote.get("author") or {}
+    avatar = _http_image(author.get("avatar_url") or "")
+    thumb_url = None
+    media = quote.get("media") or {}
+    for m in (media.get("all") or media.get("photos") or []):
+        if isinstance(m, dict) and m.get("type") == "photo" and m.get("url"):
+            thumb_url = m["url"]
+            break
+    thumb = _http_image(thumb_url) if thumb_url else None
+    try:
+        img = qr.render_quote(quote, avatar_img=avatar, thumb_img=thumb)
+    except Exception:
+        log.exception("quote card render failed")
+        return False
+    try:
+        img.convert("RGB").save(out_path, "JPEG", quality=88)
+        return True
+    except Exception:
+        log.exception("quote card save failed")
+        return False
+
+
+async def _send_quote_after(ctx, chat_id: int, tweet_id: str) -> None:
+    """After the main X media went out: attach the quote card, or a short
+    note that the quote is unavailable. Never blocks the main delivery."""
+    try:
+        qstate, qquote = await asyncio.to_thread(x_quote_state, tweet_id)
+    except Exception:  # noqa: BLE001
+        log.exception("quote state lookup failed for %s", tweet_id)
+        return
+    if qstate == "none":
+        return
+    if qstate == "unavailable":
+        try:
+            await ctx.bot.send_message(
+                chat_id,
+                "↪️ نقل قول این پست موجود نیست (حذف‌شده یا محتوای خصوصی).",
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("quote-unavailable note failed")
+        return
+    card_dir = tempfile.mkdtemp(prefix="xd-quote-")
+    card = os.path.join(card_dir, "quote.jpg")
+    try:
+        ok = await asyncio.to_thread(render_quote_card, qquote, card)
+    except Exception:  # noqa: BLE001
+        log.exception("quote card build failed for %s", tweet_id)
+        ok = False
+    if not ok:
+        return
+    try:
+        with open(card, "rb") as fh:
+            await ctx.bot.send_photo(chat_id, photo=fh,
+                                     caption=_quote_caption(qquote))
+    except Exception:  # noqa: BLE001
+        log.exception("quote card send failed for %s", tweet_id)
+    finally:
+        shutil.rmtree(card_dir, ignore_errors=True)
 
 
 def _media_int(value) -> int | None:
@@ -1540,7 +1794,7 @@ def download_ig_profile_pic(username: str) -> tuple[str | None, str | None]:
         return dest, None
     except Exception as e:
         log.warning("ig profile pic %s failed: %s", username, e)
-        return None, f"خطا: {str(e)[:150]}"
+        return None, f"خطا: {redact_text(str(e)[:150])}"
 
 
 # ── Instagram carousel + YouTube community post (photos / albums) ────────
@@ -1892,6 +2146,31 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
            "\n\n✅ تو کاربر مجازی. /whoami و /mystats همیشه در دسترسن."),
         reply_markup=mode_kb(update.effective_chat.id),
     )
+
+
+def _links_in_message(msg) -> list[str]:
+    """HTTP(S) URLs in this message's OWN text/caption + entities only.
+
+    Never inspects reply_to_message: a plain-text reply to a delivered post
+    must do nothing. Includes text_link entity URLs and url-entity spans.
+    """
+    links: list[str] = []
+    text = msg.text or msg.caption or ""
+    for m in URL_RE.finditer(text or ""):
+        links.append(m.group(0))
+    ents = msg.entities or msg.caption_entities or []
+    for ent in ents:
+        if ent.type == "text_link" and ent.url:
+            links.append(ent.url)
+        elif ent.type == "url" and text:
+            links.append(text[ent.offset: ent.offset + ent.length])
+    seen: set[str] = set()
+    out: list[str] = []
+    for l in links:
+        if l and l not in seen:
+            seen.add(l)
+            out.append(l)
+    return out
 
 
 def extract_url(text: str) -> str | None:
@@ -2764,16 +3043,13 @@ def cached_guest_result(url: str, result_id: str):
 
 
 def guest_source(msg) -> tuple[str | None, str]:
-    """URL + raw text from the mention itself or from the message it replies to."""
-    texts = [msg.text or msg.caption or ""]
-    rep = getattr(msg, "reply_to_message", None)
-    if rep is not None:
-        texts.append(rep.text or rep.caption or "")
-    for t in texts:
-        url = extract_url(t)
-        if url:
-            return url, t
-    return None, texts[0]
+    """URL + raw text from the mention's OWN message only (text/caption +
+    entities incl. text_link). The replied-to post is NEVER scanned (item 2)."""
+    raw = msg.text or msg.caption or ""
+    links = _links_in_message(msg)
+    if links:
+        return links[0], raw
+    return None, raw
 
 
 async def _guest_reply(ctx, msg, text: str):
@@ -2805,7 +3081,7 @@ async def _guest_edit(ctx, inline_message_id: str | None, text: str,
     try:
         await ctx.bot.edit_message_text(
             text[:4000], inline_message_id=inline_message_id,
-            reply_markup=reply_markup)
+            parse_mode="HTML", reply_markup=reply_markup)
     except TelegramError as exc:
         log.info("guest reply edit skipped: %s", exc)
 
@@ -2958,6 +3234,13 @@ def _guest_fetch(url: str, note: str) -> dict:
             work = {"kind": "photo", "url": photos[0]["url"],
                     "source_url": url,
                     "caption": _link_safe_truncate(cap)}
+            qstate, qquote = _quote_state(
+                ((fetch_x_tweet(tid) or {}).get("tweet") or {}))
+            work["qstate"] = qstate
+            if qstate == "ok":
+                work["quote"] = qquote
+            elif qstate == "unavailable":
+                work["quote_unavailable"] = True
             if len(items) > 1:
                 # Guest replies hold one media item only — the caller stacks
                 # these into a single mosaic grid instead of dropping slides.
@@ -2969,12 +3252,20 @@ def _guest_fetch(url: str, note: str) -> dict:
             selfrep = x_self_reply_continuation(tid)
             if selfrep:
                 cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
-            return {"kind": "video", "url": variant["url"],
+            work = {"kind": "video", "url": variant["url"],
                     "source_url": url,
                     "width": variant.get("width") or 0,
                     "height": variant.get("height") or 0,
                     "duration": variant.get("duration") or 0,
                     "caption": _link_safe_truncate(cap)}
+            qstate, qquote = _quote_state(
+                ((fetch_x_tweet(tid) or {}).get("tweet") or {}))
+            work["qstate"] = qstate
+            if qstate == "ok":
+                work["quote"] = qquote
+            elif qstate == "unavailable":
+                work["quote_unavailable"] = True
+            return work
         if videos:
             return {"error": "ویدیویی برای این پست پیدا نکردم (خصوصی/حذف‌شده یا API در دسترس نیست)."}
         # text-only post: the "media" is the post text itself
@@ -3089,6 +3380,12 @@ async def _guest_mosaic_deliver(ctx, inline_message_id: str | None, work: dict,
     pub_name = None
     try:
         stills = await asyncio.to_thread(_mosaic_stills, items, tmpdir)
+        if work.get("qstate") == "ok" and work.get("quote"):
+            qcard = os.path.join(tmpdir, "quote.jpg")
+            if await asyncio.to_thread(render_quote_card, work["quote"],
+                                       qcard):
+                stills.append(qcard)
+                log.info("mosaic: quote card added as a cell")
         if len(stills) < 2:
             log.info("mosaic: only %d usable slide(s)", len(stills))
             return False
@@ -3099,7 +3396,9 @@ async def _guest_mosaic_deliver(ctx, inline_message_id: str | None, work: dict,
         if not pub_url:
             log.info("mosaic: could not publish the grid image")
             return False
-        media = InputMediaPhoto(media=pub_url, caption=_link_safe_truncate(cap, 1024))
+        media = InputMediaPhoto(media=pub_url,
+                                caption=_link_safe_truncate(cap, 1024),
+                                show_caption_above_media=True)
         await ctx.bot.edit_message_media(
             media, inline_message_id=inline_message_id,
             reply_markup=reply_markup)
@@ -3242,6 +3541,17 @@ async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
     kind = work.get("kind")
     cap = work.get("caption") or None
     url = work.get("url", "")
+    # Quoted tweet: a single guest reply can hold one media item only, so
+    # the quote travels as a text note here and the full card in the PV.
+    qstate = work.get("qstate")
+    if qstate == "ok":
+        cap = _quote_append(cap, _quote_text_note(work.get("quote")))
+    elif qstate == "unavailable":
+        cap = _quote_append(cap, _quote_text_note(None))
+    if cap:
+        cap = _link_safe_truncate(cap, 1024)
+    if cap != (work.get("caption") or None):
+        work = {**work, "caption": cap}
 
     # IP-locked stream (YouTube): skip the doomed URL attempt and go straight
     # to download + public bridge.
@@ -3502,9 +3812,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     url, raw = guest_source(msg)
     if not url:
-        await _guest_reply(
-            ctx, msg,
-            "🔗 یه لینک بفرست، یا به پیام حاوی لینک ریپلای کن و ربات رو منشن کن.")
+        # Item 2: mention/reply with no link of its own → stay silent.
         return
 
     result_id = "g" + secrets.token_hex(4)
@@ -3586,7 +3894,12 @@ async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if not await rate_gate(update):
         return
-    await handle_link(update, ctx, update.message.text or "")
+    links = _links_in_message(update.message)
+    if not links:
+        # Item 2: reply to a delivered post with no link of its own → do
+        # nothing: no reply, no error, no status message.
+        return
+    await handle_link(update, ctx, links[0])
 
 
 async def handle_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
@@ -3671,11 +3984,12 @@ async def do_ig_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE, username
             await wait_msg.delete()
         except Exception:
             pass
-    except Exception as e:
+    except Exception as exc:  # noqa: BLE001
         log.exception("ig profile failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+                await wait_msg.edit_text(explain_error(exc, "ig-post"),
+                                          parse_mode="HTML")
         except Exception:
             pass
     finally:
@@ -3851,6 +4165,7 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
             except Exception:
                 pass
             os.remove(path)
+            await _send_quote_after(ctx, chat_id, tweet_id)
             return
         # ── album: photos and/or several videos, in post order ──
         total = len(items)
@@ -3890,6 +4205,7 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
                     reply_markup=await add_share(update, group_msgs, "album"))
             except Exception:
                 log.exception("share kb attach failed")
+        await _send_quote_after(ctx, chat_id, tweet_id)
         record_usage(uid, "album",
                      sum(os.path.getsize(it["path"]) for it in downloaded
                          if os.path.isfile(it["path"])), name=uname)
@@ -3900,11 +4216,12 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
         if failed:
             await update.message.reply_text(
                 f"✅ ارسال شد — ⚠️ {failed} اسلاید دانلود نشد.")
-    except Exception as e:
+    except Exception as exc:  # noqa: BLE001
         log.exception("x photos failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+                await wait_msg.edit_text(explain_error(exc, "x-tweet"),
+                                          parse_mode="HTML")
         except Exception:
             pass
     finally:
@@ -3941,7 +4258,9 @@ async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None
                 handles.append(fh)
                 cap = caption if (start == 0 and i == 0) else None
                 if it["type"] == "photo":
-                    media.append(InputMediaPhoto(media=fh, caption=cap))
+                    media.append(InputMediaPhoto(
+                        media=fh, caption=cap,
+                        show_caption_above_media=True))
                 else:
                     media.append(InputMediaVideo(
                         media=fh, caption=cap, supports_streaming=True))
@@ -4032,11 +4351,12 @@ async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
             pass
         if failed:
             await update.message.reply_text(f"⚠️ {failed} اسلاید دانلود نشد.")
-    except Exception as e:
+    except Exception as exc:  # noqa: BLE001
         log.exception("ig post failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+                await wait_msg.edit_text(explain_error(exc, "ig-post"),
+                                          parse_mode="HTML")
         except Exception:
             pass
     finally:
@@ -4091,11 +4411,12 @@ async def do_yt_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: st
             pass
         if failed:
             await update.message.reply_text(f"⚠️ {failed} عکس دانلود نشد.")
-    except Exception as e:
+    except Exception as exc:  # noqa: BLE001
         log.exception("youtube post failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+                await wait_msg.edit_text(explain_error(exc, "yt-post"),
+                                          parse_mode="HTML")
         except Exception:
             pass
     finally:
@@ -4173,6 +4494,7 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
             await sent.edit_reply_markup(reply_markup=await add_share(update, sent, "media"))
         except Exception:
             log.exception("share kb attach failed")
+        await _send_quote_after(ctx, chat_id, tweet_id)
         remember_file(f"https://x.com/i/status/{tweet_id}", sent)
         record_usage(uid, "video", size, name=uname)
         try:
@@ -4180,11 +4502,12 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
         except Exception:
             pass
         os.remove(path); path = None
-    except Exception as e:
+    except Exception as exc:  # noqa: BLE001
         log.exception("x video pick failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+                await wait_msg.edit_text(explain_error(exc, "x-tweet"),
+                                          parse_mode="HTML")
         except Exception:
             pass
     finally:
@@ -4252,7 +4575,7 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO)
         path, err, post_caption = await asyncio.to_thread(run_ytdlp, url, quality, audio_only)
         if err:
-            await wait_msg.edit_text(f"❌ {err}")
+            await wait_msg.edit_text(f"❌ {err}", parse_mode="HTML")
             return
 
         size = os.path.getsize(path)
@@ -4323,10 +4646,20 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         except Exception:
             pass
         os.remove(path)
-    except Exception as e:
-        log.exception("download failed")
+    except XDError as exc:
+        log_failure(exc.stage, exc, url)
         try:
-            await wait_msg.edit_text(f"❌ خطا: {str(e)[:200]}")
+            await wait_msg.edit_text(
+                explain_error(exc, exc.stage, exc.detail),
+                parse_mode="HTML")
+        except Exception:
+            pass
+    except Exception as exc:  # noqa: BLE001 - upload/telegram failures
+        log_failure("telegram-upload", exc, url)
+        try:
+            await wait_msg.edit_text(
+                explain_error(exc, "telegram-upload"),
+                parse_mode="HTML")
         except Exception:
             pass
     finally:

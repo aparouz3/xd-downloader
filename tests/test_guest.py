@@ -146,17 +146,17 @@ def test_no_url_and_reply():
     fake = FakeBot()
     ctx = SimpleNamespace(bot=fake)
     run(bot._handle_guest(mk_update("@xdbot hello there"), ctx))
-    check("no-url gets hint", len(fake.calls) == 1 and "لینک" in
-          (fake.calls[0][1].input_message_content.message_text or ""))
+    # Item 2: mention with no link → nothing sent at all.
+    check("no-url stays silent", len(fake.calls) == 0)
 
     bot.GUEST_LAST.clear()
     fake = FakeBot()
     run(bot._handle_guest(
         mk_update("@xdbot", reply_text="watch https://example.com/replied"),
         SimpleNamespace(bot=fake)))
-    check("url taken from replied message", len(fake.calls) == 1)
-    stored = list(bot.GUEST_TOKENS.values())[-1]["url"]
-    check("replied url stored", stored == "https://example.com/replied")
+    # Item 2: links in the replied-to post are never scanned; no reply.
+    check("replied message ignored", len(fake.calls) == 0)
+    check("no token from reply", bot.GUEST_TOKENS == {})
 
 
 def test_access_rules():
@@ -1299,6 +1299,139 @@ def test_stats_command_handling():
     run(scenario())
 
 
+def test_quote_state():
+    check("no quote", bot._quote_state({}) == ("none", None))
+    check("plain tweet", bot._quote_state({"text": "hi"}) == ("none", None))
+    tomb = {"type": "tombstone", "reason": "deleted", "id": "1",
+            "url": "https://x.com/i/status/1"}
+    st, qq = bot._quote_state({"quote": tomb})
+    check("tombstone is unavailable", st == "unavailable" and qq is tomb)
+    okq = {"author": {"screen_name": "ali", "name": "Ali"},
+           "text": "بگفت paixو", "media": {"photos": []}}
+    st, qq = bot._quote_state({"quote": okq})
+    check("usable quote is ok", st == "ok" and qq is okq)
+    check("empty stub is unavailable",
+          bot._quote_state({"quote": {"author": {}, "text": ""}})[0]
+          == "unavailable")
+    check("unknown type is unavailable",
+          bot._quote_state({"quote": {"type": "unknown"}})[0]
+          == "unavailable")
+
+
+def test_quote_helpers():
+    check("quote caption @handle",
+          bot._quote_caption({"author": {"screen_name": "ali",
+                                           "name": "Ali"}}) == "نقل قول از @ali")
+    check("quote caption name only",
+          bot._quote_caption({"author": {"name": "آقا urgent"}}) ==
+          "نقل قول از آقا urgent")
+    check("quote caption none", bot._quote_caption(None) == "نقل قول")
+    check("video note names the author",
+          "@ali" in bot._quote_text_note(
+              {"author": {"screen_name": "ali", "name": "Ali"}}))
+    check("unavailable note",
+          "موجود نیست" in bot._quote_text_note(None))
+    check("append note", bot._quote_append("base", "add") == "base\n\nadd")
+    check("append to empty", bot._quote_append(None, "add") == "add")
+
+
+def test_guest_mosaic_includes_quote():
+    """Photos + quote in guest mode => quote card becomes a mosaic cell."""
+    orig_fetch, orig_stills, orig_compose, orig_publish = (
+        bot._guest_fetch, bot._mosaic_stills, bot._compose_mosaic,
+        bot.publish_public_file)
+    seen = {}
+    try:
+        bot.GUEST_DELIVER = True
+        bot.GUEST_ALLOWED_IDS = {777, bot.ALLOWED_USER_ID}
+        bot._guest_fetch = lambda u, n: {
+            "kind": "photo", "url": "https://cdn.example/0.jpg",
+            "items": [{"type": "photo", "url": "https://cdn.example/0.jpg"},
+                      {"type": "photo", "url": "https://cdn.example/1.jpg"}],
+            "caption": "متن پست اصلی",
+            "qstate": "ok",
+            "quote": {"author": {"screen_name": "ali", "name": "Ali"},
+                      "text": "سلام% unおめでとう", "media": {"all": []}},
+        }
+
+        def fake_stills(items, tmpdir):
+            seen["n"] = len(items)
+            return [os.path.join(tmpdir, f"{i}.jpg") for i in range(len(items))]
+
+        def fake_compose(stills, out):
+            seen["compose_stills"] = list(stills)
+            open(out, "wb").write(b"JPEGGRID")
+            return True
+
+        def fake_publish(path):
+            return "https://pub.example/mosaic.jpg", "mosaic.jpg"
+
+        bot._mosaic_stills = fake_stills
+        bot._compose_mosaic = fake_compose
+        bot.publish_public_file = fake_publish
+        fake = DeliverBot()
+        bot.GUEST_LAST.clear()
+
+        async def scenario():
+            await bot._handle_guest(mk_update("@xdbot https://example.com/m",
+                                              uid=777),
+                                    SimpleNamespace(bot=fake))
+            for t in list(bot._GUEST_TASKS):
+                await t
+
+        run(scenario())
+        check("mosaic quote: quote card became a cell",
+              any(p.endswith("quote.jpg")
+                  for p in seen.get("compose_stills", [])))
+        check("mosaic quote: both main slides kept", seen.get("n") == 2)
+        check("mosaic quote: media edit has inline id",
+              any(m[2] is not None for m in fake.media_edits))
+    finally:
+        bot._guest_fetch = orig_fetch
+        bot._mosaic_stills = orig_stills
+        bot._compose_mosaic = orig_compose
+        bot.publish_public_file = orig_publish
+        bot.GUEST_DELIVER = False
+        bot.GUEST_INFLIGHT.clear(); bot.FILE_CACHE.clear()
+
+
+def test_guest_video_quote_note():
+    """Guest video + quote => caption carries the quote note; no quote =>
+    'unavailable' note."""
+    orig_fetch = bot._guest_fetch
+    try:
+        bot.GUEST_DELIVER = True
+        bot.GUEST_ALLOWED_IDS = {777, bot.ALLOWED_USER_ID}
+
+        async def scenario(qstate, qquote, needle):
+            bot.GUEST_LAST.clear()
+            bot._guest_fetch = lambda u, n: {
+                "kind": "video", "url": "https://cdn.example/v.mp4",
+                "width": 1280, "height": 720, "duration": 10,
+                "caption": "متن پست اصلی", "qstate": qstate,
+                **({"quote": qquote} if qquote is not None else {})}
+            fake = DeliverBot()
+            await bot._handle_guest(mk_update("@xdbot https://example.com/v",
+                                              uid=777),
+                                    SimpleNamespace(bot=fake))
+            for t in list(bot._GUEST_TASKS):
+                await t
+            joined = " ".join((m.caption or "") for m, _, _ in fake.media_edits)
+            check(f"guest video caption quote note ({needle})",
+                  needle in joined)
+            check(f"guest video single inline edit ({needle})",
+                  len(fake.media_edits) == 1)
+
+        okq = {"author": {"screen_name": "ali", "name": "Ali"},
+               "text": "نقل قول ex", "media": {"all": []}}
+        run(scenario("ok", okq, "نقل قول از @ali"))
+        run(scenario("unavailable", None, "موجود نیست"))
+    finally:
+        bot._guest_fetch = orig_fetch
+        bot.GUEST_DELIVER = False
+        bot.GUEST_INFLIGHT.clear(); bot.FILE_CACHE.clear()
+
+
 def test_app_wiring():
     app = bot.Application.builder().token("123456:ABCDEF").build()
     if bot.GUEST_MODE:
@@ -1639,7 +1772,9 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_auto_quality_fallback, test_oversize_download_ladder,
            test_multi_user, test_panel, test_media_posts,
            test_stats_command_handling, test_app_wiring,
-           test_start_redeem, test_start_gate_for_strangers]:
+           test_start_redeem, test_start_gate_for_strangers,
+           test_quote_state, test_quote_helpers,
+           test_guest_mosaic_includes_quote, test_guest_video_quote_note]:
     print("\n--", fn.__name__)
     fn()
 
