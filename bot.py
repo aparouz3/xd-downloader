@@ -1203,6 +1203,8 @@ async def _send_quote_after(ctx, chat_id: int, tweet_id: str) -> None:
         except Exception:  # noqa: BLE001
             log.exception("quote-unavailable note failed")
         return
+    if not qquote:
+        return
     card_dir = tempfile.mkdtemp(prefix="xd-quote-")
     card = os.path.join(card_dir, "quote.jpg")
     try:
@@ -1211,6 +1213,22 @@ async def _send_quote_after(ctx, chat_id: int, tweet_id: str) -> None:
         log.exception("quote card build failed for %s", tweet_id)
         ok = False
     if not ok:
+        # No image renderer on this host (Pillow/fonts missing)? Send the
+        # quote as text so it still reaches PV — the card can render later.
+        try:
+            author = qquote.get("author") or {}
+            name = author.get("name") or ""
+            screen = author.get("screen_name") or ""
+            qtext = (qquote.get("text") or "").strip()
+            note = f"↪️ نقل قول از @{screen}" if screen else "↪️ نقل قول"
+            if name:
+                note += f" — {name}"
+            if qtext:
+                note += f"\n\n{qtext}"
+            await ctx.bot.send_message(
+                chat_id, _link_safe_truncate(note, 900))
+        except Exception:  # noqa: BLE001
+            log.exception("quote fallback note failed for %s", tweet_id)
         return
     try:
         with open(card, "rb") as fh:
