@@ -154,6 +154,10 @@ git clone https://github.com/aparouz3/xd-downloader.git
 cd xd-downloader
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
+# Quote cards (RTL Persian/Arabic + emoji) additionally need Pillow and,
+# on the host, Noto fonts so Persian and emoji render as glyphs, not boxes:
+#   pip install Pillow
+#   sudo apt install -y fonts-noto-core fonts-noto-color-emoji
 ```
 
 ### 3. Configure
