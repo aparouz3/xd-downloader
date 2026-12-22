@@ -1130,7 +1130,7 @@ def _quote_text_note(quote: dict | None) -> str:
     who = f"@{screen}" if screen else (name or "ناشناس")
     qtext = (quote.get("text") or "").strip()
     head = f"↪️ این پست نقل قول از {who} دارد"
-    return f"{head}\n\n```{qtext}```" if qtext else head
+    return f"{head}\n\n```\n{qtext}\n```" if qtext else head
 
 
 def _quote_append(base: str | None, add: str) -> str:
@@ -1268,7 +1268,7 @@ def _quote_main_caption(qcap: str | None, main_cap: str | None,
     """
     qcap = (qcap or "").strip()
     main_cap = (main_cap or "").strip()
-    fence = ("```", "```")
+    fence = ("```\n", "\n```")
     if not qcap:
         return main_cap[:limit]
     if not main_cap:
