@@ -1018,12 +1018,26 @@ def x_video_variants(tweet_id: str) -> list[dict]:
     if not data:
         return []
     media = ((data or {}).get("tweet") or {}).get("media") or {}
+    return _x_video_variants_from_media(media)
+
+
+def _x_video_variants_from_media(media: dict) -> list[dict]:
+    """Variants of one tweet's ``media`` dict (works for quote payloads too)."""
+    media = media or {}
+    entries = list(media.get("videos") or [])
+    for m in media.get("all") or []:
+        if (m.get("type") or "").lower() in ("video", "gif") and m not in entries:
+            entries.append(m)
     out = []
-    for v in media.get("videos", []):
+    for v in entries:
         duration = v.get("duration")
         width, height = v.get("width"), v.get("height")
-        variants = [x for x in (v.get("variants") or []) if "video/mp4" in (x.get("content_type") or "")]
-        if not variants and v.get("url", "").startswith("https://video.twimg.com"):
+        raw = v.get("variants") or v.get("formats") or []
+        variants = [x for x in raw if x.get("url") and (
+            "video/mp4" in (x.get("content_type") or "")
+            or (x.get("container") or "").lower() == "mp4"
+            or ".mp4" in (x.get("url") or ""))]
+        if not variants and (v.get("url") or "").startswith("https://video.twimg.com"):
             variants = [{"url": v["url"], "bitrate": 0}]
         for x in variants:
             out.append({
@@ -3248,6 +3262,36 @@ def _guest_fetch(url: str, note: str) -> dict:
             return work
         if videos:
             return {"error": "ویدیویی برای این پست پیدا نکردم (خصوصی/حذف‌شده یا API در دسترس نیست)."}
+        # Main post has no media of its own — but the QUOTE might. Send the
+        # quote's media with the quote caption, then a "--" line, then the
+        # main post text.
+        qstate, qquote = _quote_state(
+            ((fetch_x_tweet(tid) or {}).get("tweet") or {}))
+        if qstate == "ok" and qquote:
+            qitems = _x_items_from_tweet(qquote)
+            qphotos = [i for i in qitems if i["type"] == "photo"]
+            qvariant = _pick_x_video_variant(
+                _x_video_variants_from_media(qquote.get("media") or {}))
+            if qphotos or qvariant:
+                qcap = sanitize_caption(qquote.get("text") or "")
+                main_cap = own or sanitize_caption(x_tweet_caption(tid))
+                if qcap and main_cap:
+                    cap = qcap + "\n--\n" + main_cap
+                else:
+                    cap = qcap or main_cap
+                if qphotos:
+                    return {"kind": "photo", "url": qphotos[0]["url"],
+                            "source_url": url,
+                            "caption": _link_safe_truncate(cap),
+                            "items": qitems, "quote_shown": True}
+                if qvariant:
+                    return {"kind": "video", "url": qvariant["url"],
+                            "source_url": url,
+                            "width": qvariant.get("width") or 0,
+                            "height": qvariant.get("height") or 0,
+                            "duration": qvariant.get("duration") or 0,
+                            "caption": _link_safe_truncate(cap),
+                            "quote_shown": True}
         # text-only post: the "media" is the post text itself
         thread = x_thread_texts(tid)
         body = ("\n\n".join(thread) if thread

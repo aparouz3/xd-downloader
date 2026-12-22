@@ -1116,6 +1116,36 @@ def test_x_slides_and_usage_limits():
               len(single.get("items") or []) == 1)
         check("guest X single reply shows the slide",
               single.get("url") == "https://pbs/p1.jpg")
+
+        # Main post has NO media but its QUOTE carries a video → send the
+        # quote's video, caption = quote text + "\n--\n" + main text.
+        orig_fx = bot.fetch_x_tweet
+        try:
+            bot.x_media_items = lambda tid: []
+            bot.x_thread_media_items = lambda tid: []
+            bot.x_tweet_caption = lambda tid: "This song screams Reiner."
+            bot.fetch_x_tweet = lambda tid: {"tweet": {
+                "text": "This song screams Reiner.", "media": {},
+                "quote": {"type": "status", "id": "999",
+                          "text": "a character so well written",
+                          "author": {"screen_name": "rue_story"},
+                          "media": {"all": [{
+                              "type": "video", "url": "https://video/q.mp4",
+                              "width": 1280, "height": 720, "duration": 47.9,
+                              "formats": [{"url": "https://video/q-720.mp4",
+                                           "container": "mp4",
+                                           "bitrate": 2176000}]}]}}}}
+            qw = bot._guest_fetch("https://x.com/u/status/123", "")
+            check("quote-only media post is a video",
+                  qw.get("kind") == "video")
+            check("quote video url used",
+                  qw.get("url") == "https://video/q-720.mp4")
+            check("quote caption then -- then main",
+                  qw.get("caption")
+                  == "a character so well written\n--\n"
+                     "This song screams Reiner.")
+        finally:
+            bot.fetch_x_tweet = orig_fx
     finally:
         bot.x_media_items = orig_media
         bot.x_thread_media_items = orig_thread
