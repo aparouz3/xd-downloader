@@ -1458,6 +1458,7 @@ def test_quote_helpers():
     check("guest note names the author", "@ali" in note)
     check("guest note carries the quote text", "متن نقل قول" in note)
     check("guest note fences the quote text", "```\nمتن نقل قول\n```" in note)
+    check("pillow helper reports ready", bot._ensure_pillow() is True)
     check("guest note never points at PV", "پیوی" not in note)
     check("guest note with empty quote text",
           bot._quote_text_note({"author": {"screen_name": "ali"},

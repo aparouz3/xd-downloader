@@ -39,6 +39,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1149,7 +1150,47 @@ def _strip_emoji(text: str) -> str:
     return _EMOJI_RE.sub("", text or "").strip()
 
 
+_PILLOW_LOCK = threading.Lock()
+_PILLOW_STATE = {"tried": False, "ok": False}
+
+
+def _ensure_pillow(install: bool = True) -> bool:
+    """Make Pillow importable. On the cPanel host Pillow is not in the venv
+    by default, so install it once with the running interpreter's pip."""
+    try:
+        import PIL  # noqa: F401
+        _PILLOW_STATE.update(tried=True, ok=True)
+        return True
+    except Exception:  # noqa: BLE001
+        pass
+    if not install or _PILLOW_STATE["tried"]:
+        return False
+    with _PILLOW_LOCK:
+        if _PILLOW_STATE["tried"]:
+            return _PILLOW_STATE["ok"]
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--quiet",
+                 "--disable-pip-version-check", "Pillow>=10.0"],
+                capture_output=True, text=True, timeout=300)
+            if proc.returncode != 0:
+                log.info("pillow auto-install failed (%s): %s",
+                         proc.returncode, (proc.stderr or "")[-300:])
+        except Exception as exc:  # noqa: BLE001
+            log.info("pillow auto-install error: %s", exc)
+        try:
+            import PIL  # noqa: F401
+            ok = True
+        except Exception:  # noqa: BLE001
+            ok = False
+        _PILLOW_STATE.update(tried=True, ok=ok)
+        if ok:
+            log.info("pillow auto-installed for %s", sys.executable)
+        return ok
+
+
 def _quote_font(name: str, size: int):
+    _ensure_pillow()
     from PIL import ImageFont
     key = (name, size)
     f = _QUOTE_FONT_CACHE.get(key)
@@ -1192,6 +1233,9 @@ def render_quote_card(quote: dict, out_path: str) -> bool:
     render it ourselves with Pillow (libraqm ships in its wheels) and the
     bundled Vazirmatn font.
     """
+    if not _ensure_pillow():
+        log.info("quote render: Pillow missing")
+        return False
     try:
         from PIL import Image, ImageDraw
     except Exception as exc:  # noqa: BLE001
@@ -4920,6 +4964,8 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
 
 
 def main():
+    # Warm up optional Pillow (auto-installs into the venv on first start).
+    threading.Thread(target=_ensure_pillow, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
     # Panel id-input (group -2) runs before the guest handler (-1) and before
     # every regular handler (0+): the id the admin types must never be parsed
