@@ -1144,7 +1144,8 @@ def test_x_slides_and_usage_limits():
                   qw.get("caption")
                   == "a character so well written\n--\n"
                      "This song screams Reiner.")
-            # Quote with NO media at all → X's post card image + main caption.
+            # Quote with NO media at all → our rendered card image + main
+            # caption; if rendering/publishing fails, X's OG card URL.
             bot.fetch_x_tweet = lambda tid: {"tweet": {
                 "text": "آره ولی این دیسه پر بود", "media": {},
                 "quote": {"type": "status", "id": "555",
@@ -1152,12 +1153,30 @@ def test_x_slides_and_usage_limits():
                           "author": {"screen_name": "kihulk"},
                           "media": {}}}}
             bot.x_tweet_caption = lambda tid: "آره ولی این دیسه پر بود"
-            cw = bot._guest_fetch("https://x.com/u/status/123", "")
-            check("text-only quote becomes a post card image",
-                  cw.get("kind") == "photo"
-                  and cw.get("url") == "https://jf.x.com/images/post/555.png")
-            check("post card carries the main caption",
-                  cw.get("caption") == "آره ولی این دیسه پر بود")
+            orig_render = bot.render_quote_card
+            orig_pub = bot.publish_public_file
+            orig_cleanup = bot.schedule_public_cleanup
+            try:
+                bot.render_quote_card = lambda q, p: False
+                cw = bot._guest_fetch("https://x.com/u/status/123", "")
+                check("text-only quote falls back to X post card image",
+                      cw.get("kind") == "photo"
+                      and cw.get("url")
+                      == "https://jf.x.com/images/post/555.png")
+                check("post card carries the main caption",
+                      cw.get("caption") == "آره ولی این دیسه پر بود")
+                bot.render_quote_card = lambda q, p: True
+                bot.publish_public_file = lambda p: (
+                    "https://pub.example/xdmedia/card.png", "card.png")
+                bot.schedule_public_cleanup = lambda *a, **k: None
+                cw = bot._guest_fetch("https://x.com/u/status/123", "")
+                check("text-only quote uses rendered card image",
+                      cw.get("url")
+                      == "https://pub.example/xdmedia/card.png")
+            finally:
+                bot.render_quote_card = orig_render
+                bot.publish_public_file = orig_pub
+                bot.schedule_public_cleanup = orig_cleanup
         finally:
             bot.fetch_x_tweet = orig_fx
     finally:
@@ -1888,6 +1907,22 @@ def test_oversize_download_ladder():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_render_quote_card_real():
+    """Real Pillow render: RTL Persian quote card becomes a PNG."""
+    out = os.path.join(tempfile.gettempdir(), "xd_qcard_real.png")
+    try:
+        os.remove(out)
+    except OSError:
+        pass
+    ok = bot.render_quote_card(
+        {"text": "انارهاتون رو Dune کردید؟ 😂\nخط دوم متن",
+         "author": {"name": "kihulk", "screen_name": "kihulk"}}, out)
+    check("quote card renders png", ok and os.path.getsize(out) > 2000)
+    with open(out, "rb") as fh:
+        check("quote card is png", fh.read(4) == b"\x89PNG")
+
+
+
 def test_quote_photo_keys():
     """Quote photo keys: photos extracted, videos ignored, empty tolerated."""
     check("photo keys extracted", bot._quote_photo_keys({
@@ -1917,7 +1952,7 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_start_redeem, test_start_gate_for_strangers,
            test_quote_state, test_quote_helpers,
            test_guest_mosaic_includes_quote, test_guest_video_quote_note,
-           test_quote_photo_keys]:
+           test_quote_photo_keys, test_render_quote_card_real]:
     print("\n--", fn.__name__)
     fn()
 

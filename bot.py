@@ -1137,6 +1137,126 @@ def _quote_append(base: str | None, add: str) -> str:
     return (base + "\n\n" + add) if base else add
 
 
+QUOTE_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "fonts")
+_QUOTE_FONT_CACHE: dict[tuple[str, int], object] = {}
+_EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF"
+    "\U0000FE00-\U0000FE0F\U0000200D\U000020E3]+")
+
+
+def _strip_emoji(text: str) -> str:
+    return _EMOJI_RE.sub("", text or "").strip()
+
+
+def _quote_font(name: str, size: int):
+    from PIL import ImageFont
+    key = (name, size)
+    f = _QUOTE_FONT_CACHE.get(key)
+    if f is None:
+        f = ImageFont.truetype(os.path.join(QUOTE_FONT_DIR, name), size)
+        _QUOTE_FONT_CACHE[key] = f
+    return f
+
+
+def _rtl_wrap(draw, text: str, font, max_w: int) -> list[str]:
+    """Greedy word-wrap using RTL-aware measurement (libraqm if present)."""
+    lines: list[str] = []
+    for para in (text or "").splitlines():
+        para = para.strip()
+        if not para:
+            continue
+        cur = ""
+        for word in para.split():
+            cand = f"{cur} {word}".strip()
+            try:
+                w = draw.textlength(cand, font=font, direction="rtl",
+                                    language="fa")
+            except Exception:  # noqa: BLE001 - no raqm: plain measure
+                w = draw.textlength(cand, font=font)
+            if cur and w > max_w:
+                lines.append(cur)
+                cur = word
+            else:
+                cur = cand
+        if cur:
+            lines.append(cur)
+    return lines
+
+
+def render_quote_card(quote: dict, out_path: str) -> bool:
+    """Draw the quoted post as a clean white card image with proper RTL text.
+
+    X's own OG card (jf.x.com/images/post/<id>.png) garbles Persian: words
+    run left-to-right, lines left-align and long text fades to white. We
+    render it ourselves with Pillow (libraqm ships in its wheels) and the
+    bundled Vazirmatn font.
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except Exception as exc:  # noqa: BLE001
+        log.info("quote render: Pillow missing: %s", exc)
+        return False
+    raw = re.sub(r"<[^>]*>", "", str(quote.get("text") or ""))
+    text = _strip_emoji(raw)
+    author = quote.get("author") or {}
+    name = _strip_emoji(str(author.get("name")
+                            or author.get("screen_name") or ""))[:60]
+    handle = ""
+    if author.get("screen_name"):
+        handle = "@" + _strip_emoji(str(author["screen_name"]))
+    if not text and not name:
+        return False
+    try:
+        body = _quote_font("Vazirmatn-Regular.ttf", 40)
+        bold = _quote_font("Vazirmatn-Bold.ttf", 38)
+        small = _quote_font("Vazirmatn-Regular.ttf", 32)
+    except Exception as exc:  # noqa: BLE001
+        log.info("quote render: font load failed: %s", exc)
+        return False
+    width = 1080
+    pad = 56
+    max_w = width - 2 * pad
+    probe = ImageDraw.Draw(Image.new("RGB", (8, 8), "#ffffff"))
+    name_lines = _rtl_wrap(probe, name, bold, max_w)[:2] if name else []
+    body_lines = _rtl_wrap(probe, text, body, max_w)
+    line_h = 62
+    head_h = 0
+    if name:
+        head_h = len(name_lines) * 54 + (48 if handle else 0) + 34
+    height = pad + head_h + len(body_lines) * line_h + pad
+    height = max(300, height)
+    img = Image.new("RGB", (width, height), "#ffffff")
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([3, 3, width - 4, height - 4], radius=28,
+                        outline="#cfd9de", width=3)
+    x_r = width - pad
+    y = pad
+    for ln in name_lines:
+        d.text((x_r, y), ln, font=bold, fill="#0f1419", direction="rtl",
+               language="fa", anchor="ra")
+        y += 54
+    if handle:
+        d.text((x_r, y), handle, font=small, fill="#536471", anchor="ra")
+        y += 48
+    if name:
+        y += 34
+    for ln in body_lines:
+        if y + line_h > height - pad + 6:
+            break
+        d.text((x_r, y), ln, font=body, fill="#0f1419", direction="rtl",
+               language="fa", anchor="ra")
+        y += line_h
+    try:
+        tmp = out_path + ".part"
+        img.save(tmp, "PNG")
+        os.replace(tmp, out_path)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.info("quote render: save failed (%s): %s", out_path, exc)
+        return False
+
+
 def _quote_main_caption(qcap: str | None, main_cap: str | None,
                         limit: int = 1024) -> str:
     """Quote text, then a ``--`` line, then the MAIN post text.
@@ -1210,7 +1330,13 @@ def fetch_quote_card(quote: dict, out_path: str) -> bool:
     if not tid:
         log.info("quote card skipped: no tweet id for %s", quote.get("id"))
         return False
-    # Text-only (or photo-less) quote: X's own post card image.
+    # Text-only (or photo-less) quote: render our own card (X's OG card
+    # garbles Persian), fall back to X's post card only if rendering fails.
+    try:
+        if render_quote_card(quote, out_path):
+            return True
+    except Exception as exc:  # noqa: BLE001
+        log.info("local quote card failed: %s", exc)
     url = f"https://jf.x.com/images/post/{tid}.png"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
@@ -3330,14 +3456,27 @@ def _guest_fetch(url: str, note: str) -> dict:
                             "duration": qvariant.get("duration") or 0,
                             "caption": _link_safe_truncate(cap),
                             "quote_shown": True}
-            # Quote has no media at all → show it as X's own rendered post
-            # card image, with the MAIN post caption underneath.
+            # Quote has no media at all → our own rendered card image (X's
+            # OG card garbles Persian), with the MAIN post caption underneath.
             qid = str(qquote.get("id") or "").strip()
             if re.fullmatch(r"\d+", qid):
                 main_cap = own or sanitize_caption(x_tweet_caption(tid))
                 qcap = sanitize_caption(qquote.get("text") or "")
+                card_url = None
+                try:
+                    card_path = os.path.join(
+                        DOWNLOAD_DIR, "qcard_" + qid + ".png")
+                    if render_quote_card(qquote, card_path):
+                        pub_url, pub_name = publish_public_file(card_path)
+                        if pub_url:
+                            schedule_public_cleanup(pub_name)
+                            card_url = pub_url
+                except Exception as exc:  # noqa: BLE001
+                    log.info("local quote card failed: %s", exc)
+                if not card_url:
+                    card_url = f"https://jf.x.com/images/post/{qid}.png"
                 return {"kind": "photo",
-                        "url": f"https://jf.x.com/images/post/{qid}.png",
+                        "url": card_url,
                         "source_url": url, "direct": True,
                         "caption": _link_safe_truncate(main_cap or qcap),
                         "quote_shown": True}
