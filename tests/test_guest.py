@@ -1138,6 +1138,30 @@ def test_x_slides_and_usage_limits():
         finally:
             bot.fetch_x_tweet = orig_fx2
 
+        # Quote whose post is a thread (رشتو): the quoted author's
+        # continuation slides join the quote's items for the mosaic.
+        bot.x_media_items = lambda tid: []
+        bot.x_tweet_caption = lambda tid: "main text"
+        bot.fetch_x_tweet = lambda tid: {"tweet": {
+            "text": "main text", "media": {},
+            "quote": {"type": "status", "id": "888",
+                      "text": "quote text",
+                      "author": {"screen_name": "pegs_POV"},
+                      "media": {"all": [{"type": "photo",
+                                         "url": "https://pbs/q1.jpg"}]}}}}
+        bot.x_thread_media_items = lambda tid: (
+            [{"type": "photo", "url": "https://pbs/q2.jpg"},
+             {"type": "photo", "url": "https://pbs/q3.jpg"}]
+            if tid == "888" else [])
+        qt = bot._guest_fetch("https://x.com/u/status/123", "")
+        check("quote thread photos all collected",
+              [i["url"] for i in (qt.get("items") or [])]
+              == ["https://pbs/q1.jpg", "https://pbs/q2.jpg",
+                  "https://pbs/q3.jpg"])
+        check("quote thread post is a photo mosaic",
+              qt.get("kind") == "photo" and qt.get("quote_shown") is True)
+        bot.x_thread_media_items = lambda tid: []
+
         # Main post has NO media but its QUOTE carries a video → send the
         # quote's video, caption = quote text + "\n--\n" + main text.
         orig_fx = bot.fetch_x_tweet

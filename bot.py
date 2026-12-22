@@ -1010,6 +1010,19 @@ def x_thread_media_items(tweet_id: str) -> list[dict]:
     return items
 
 
+def _quote_media_items(qquote: dict) -> list[dict]:
+    """All media of a quoted post: its own + the author's thread (رشتو)."""
+    items = _x_items_from_tweet(qquote)
+    qid = str((qquote or {}).get("id") or "").strip()
+    if re.fullmatch(r"\d+", qid):
+        seen = {i["url"] for i in items}
+        for it in x_thread_media_items(qid):
+            if it["url"] not in seen:
+                seen.add(it["url"])
+                items.append(it)
+    return items
+
+
 def x_video_variants(tweet_id: str) -> list[dict]:
     """Return X post video variants (direct mp4s with bitrates) via fxtwitter/vxtwitter.
 
@@ -3473,11 +3486,21 @@ def _guest_fetch(url: str, note: str) -> dict:
             if qstate == "ok":
                 work["quote"] = qquote
                 qitems = _x_items_from_tweet(qquote) if qquote else []
-                if any(i["type"] == "photo" for i in qitems):
+                qextra: list[dict] = []
+                qid_q = str((qquote or {}).get("id") or "").strip()
+                if re.fullmatch(r"\d+", qid_q):
+                    seen_q = {i["url"] for i in qitems}
+                    for it in x_thread_media_items(qid_q):
+                        if it["url"] not in seen_q:
+                            seen_q.add(it["url"])
+                            qextra.append(it)
+                if any(i["type"] == "photo" for i in qitems + qextra):
                     # Main post has photos AND the quote has photos too: the
                     # quote always rides as our rendered screenshot card,
                     # merged with the main images (never its raw slides).
                     work["quote_card"] = True
+                    if qextra:
+                        work["quote_extra_items"] = qextra
             elif qstate == "unavailable":
                 work["quote_unavailable"] = True
             # Always carry the slide list: a single-photo post with a quote
@@ -3513,7 +3536,7 @@ def _guest_fetch(url: str, note: str) -> dict:
         qstate, qquote = _quote_state(
             ((fetch_x_tweet(tid) or {}).get("tweet") or {}))
         if qstate == "ok" and qquote:
-            qitems = _x_items_from_tweet(qquote)
+            qitems = _quote_media_items(qquote)
             qphotos = [i for i in qitems if i["type"] == "photo"]
             qvariant = _pick_x_video_variant(
                 _x_video_variants_from_media(qquote.get("media") or {}))
@@ -3691,6 +3714,11 @@ async def _guest_mosaic_deliver(ctx, inline_message_id: str | None, work: dict,
             if okq:
                 stills.append(qcard)
                 log.info("mosaic: quote card added as a cell")
+            extra = work.get("quote_extra_items") or []
+            if extra:
+                stills.extend(await asyncio.to_thread(
+                    _mosaic_stills, extra, tmpdir, "q"))
+                log.info("mosaic: %d quote thread slide(s) added", len(extra))
         if len(stills) < 2:
             log.info("mosaic: only %d usable slide(s)", len(stills))
             return False
@@ -3719,7 +3747,8 @@ async def _guest_mosaic_deliver(ctx, inline_message_id: str | None, work: dict,
             schedule_public_cleanup(pub_name)
 
 
-def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
+def _mosaic_stills(items: list[dict], tmpdir: str,
+                   prefix: str = "") -> list[str]:
     """Download every slide and reduce it to a plain JPEG still."""
     stills = []
     for i, it in enumerate(items):
@@ -3729,7 +3758,8 @@ def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
         headers = {"User-Agent": BROWSER_UA}
         headers.update(it.get("headers") or {})
         video = it.get("type") == "video"
-        src = os.path.join(tmpdir, f"{i:02d}" + (".mp4" if video else ".bin"))
+        src = os.path.join(tmpdir, f"{prefix}{i:02d}"
+                           + (".mp4" if video else ".bin"))
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=60) as r, \
@@ -3740,7 +3770,7 @@ def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
             continue
         # A still frame of a video slide — a plain JPEG, never a GIF.
         if video:
-            still = os.path.join(tmpdir, f"{i:02d}_still.jpg")
+            still = os.path.join(tmpdir, f"{prefix}{i:02d}_still.jpg")
             try:
                 r = subprocess.run(
                     [FFMPEG, "-y", "-loglevel", "error",
@@ -3756,7 +3786,7 @@ def _mosaic_stills(items: list[dict], tmpdir: str) -> list[str]:
             continue
         if _sniff_kind(src) != "photo":
             # webp / anything else: re-encode to jpeg
-            still = os.path.join(tmpdir, f"{i:02d}_c.jpg")
+            still = os.path.join(tmpdir, f"{prefix}{i:02d}_c.jpg")
             try:
                 r = subprocess.run(
                     [FFMPEG, "-y", "-loglevel", "error",
