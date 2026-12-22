@@ -4293,9 +4293,12 @@ async def handle_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str)
         await do_ig_post(update, ctx, url, user_caption=text)
         return
 
-    # X/Twitter multi-photo fast path: no quality picker, album straight away.
+    # X/Twitter: never route through yt-dlp (no auth on datacenter IP → 403 /
+    # "no video could be found" yt-dlp errors). fxtwitter/twimg path handles
+    # photos, videos and slide threads; /mp3 is ignored for X (audio
+    # extraction not supported there).
     xm = X_URL_RE.search(url)
-    if xm and not text.strip().startswith("/mp3"):
+    if xm:
         await do_x_photos(update, ctx, xm.group(1), user_caption=text)
         return
 

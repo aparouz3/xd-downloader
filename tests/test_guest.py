@@ -102,6 +102,10 @@ def run(coro):
     return asyncio.run(coro)
 
 
+async def _noop_rate_gate(update):
+    return True
+
+
 def test_parse_and_filter():
     upd = mk_update("@xdbot https://example.com/a")
     check("update parses guest_message", upd.guest_message is not None)
@@ -1047,6 +1051,35 @@ def test_media_posts():
           ("ig", "https://www.instagram.com/p/ABC123/") in calls)
     check("handle_link keeps reels on the video flow",
           any(c[0] == "dl" for c in calls))
+
+
+def test_x_links_never_hit_ytdlp():
+    """X URLs (even with /mp3) must go through do_x_photos, never yt-dlp,
+    which fails on X with 403 / 'no video' on datacenter IPs."""
+    calls = {"dx": [], "yt": []}
+
+    async def fake_dx(update, ctx, tid, user_caption=""):
+        calls["dx"].append((tid, user_caption))
+
+    async def fake_yt(update, ctx, url, quality, user_caption=""):
+        calls["yt"].append(url)
+
+    orig = (bot.rate_gate, bot.is_allowed, bot.do_x_photos, bot.run_ytdlp)
+    try:
+        bot.rate_gate = _noop_rate_gate
+        bot.is_allowed = lambda update: True
+        bot.do_x_photos = fake_dx
+        bot.run_ytdlp = fake_yt
+        for text in ("/mp3 https://x.com/u/status/2135295932367597951",
+                     "https://x.com/u/status/2135295932367597951"):
+            run(bot.handle_link(mk_plain(bot.ALLOWED_USER_ID, text),
+                                FakeBot(), text))
+    finally:
+        bot.rate_gate, bot.is_allowed, bot.do_x_photos, bot.run_ytdlp = orig
+    check("do_x_photos called for both", calls["dx"] == [
+        ("2135295932367597951", "/mp3 https://x.com/u/status/2135295932367597951"),
+        ("2135295932367597951", "https://x.com/u/status/2135295932367597951")])
+    check("run_ytdlp never called for X links", calls["yt"] == [])
 
 
 def test_x_slides_and_usage_limits():
@@ -2029,7 +2062,7 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
            test_guest_carousel_album, test_x_video_duration_integer,
-           test_x_slides_and_usage_limits,
+           test_x_slides_and_usage_limits, test_x_links_never_hit_ytdlp,
            test_auto_quality_fallback, test_oversize_download_ladder,
            test_multi_user, test_panel, test_media_posts,
            test_stats_command_handling, test_app_wiring,
