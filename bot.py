@@ -1130,7 +1130,7 @@ def _quote_text_note(quote: dict | None) -> str:
     who = f"@{screen}" if screen else (name or "ناشناس")
     qtext = (quote.get("text") or "").strip()
     head = f"↪️ این پست نقل قول از {who} دارد"
-    return f"{head}\n\n{qtext}" if qtext else head
+    return f"{head}\n\n```\n{qtext}\n```" if qtext else head
 
 
 def _quote_append(base: str | None, add: str) -> str:
@@ -1259,7 +1259,8 @@ def render_quote_card(quote: dict, out_path: str) -> bool:
 
 def _quote_main_caption(qcap: str | None, main_cap: str | None,
                         limit: int = 1024) -> str:
-    """Quote text, then a ``--`` line, then the MAIN post text.
+    """Quote text (wrapped in triple-backtick fences), then a ``--`` line,
+    then the MAIN post text.
 
     The main post caption is ALWAYS kept whole; the quote text (often a long
     note tweet) is trimmed to whatever budget is left so Telegram's caption
@@ -1267,17 +1268,21 @@ def _quote_main_caption(qcap: str | None, main_cap: str | None,
     """
     qcap = (qcap or "").strip()
     main_cap = (main_cap or "").strip()
+    fence = ("```\n", "\n```")
     if not qcap:
         return main_cap[:limit]
     if not main_cap:
-        return qcap[:limit]
+        inner = limit - len(fence[0]) - len(fence[1])
+        if len(qcap) > inner:
+            qcap = qcap[:inner - 1].rstrip() + "…"
+        return fence[0] + qcap + fence[1]
     sep = "\n--\n"
-    room = limit - len(main_cap) - len(sep)
+    room = limit - len(main_cap) - len(sep) - len(fence[0]) - len(fence[1])
     if room < 20:
         return main_cap[:limit]
     if len(qcap) > room:
         qcap = qcap[:room - 1].rstrip() + "…"
-    return qcap + sep + main_cap
+    return fence[0] + qcap + fence[1] + sep + main_cap
 
 
 def _quote_photo_keys(quote: dict) -> tuple[str, list[str]]:
