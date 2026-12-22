@@ -1163,7 +1163,7 @@ def test_x_slides_and_usage_limits():
                   qw.get("url") == "https://video/q-720.mp4")
             check("quote caption then -- then main",
                   qw.get("caption")
-                  == "```\na character so well written\n```\n--\n"
+                  == "```a character so well written```\n--\n"
                      "This song screams Reiner.")
             # Quote with NO media at all → our rendered card image + main
             # caption; if rendering/publishing fails, X's OG card URL.
@@ -1438,13 +1438,13 @@ def test_quote_helpers():
           joined.endswith("\n--\nMAIN TEXT"))
     check("long quote caption fits telegram cap", len(joined) <= 1024)
     check("long quote text trimmed with ellipsis",
-          joined.startswith("```\nx") and "…" in joined)
+          joined.startswith("```x") and "…" in joined)
     check("quote join short",
-          bot._quote_main_caption("Q", "M") == "```\nQ\n```\n--\nM")
+          bot._quote_main_caption("Q", "M") == "```Q```\n--\nM")
     check("quote join without quote",
           bot._quote_main_caption("", "M") == "M")
     check("quote join without main",
-          bot._quote_main_caption("Q", "") == "```\nQ\n```")
+          bot._quote_main_caption("Q", "") == "```Q```")
     check("quote caption @handle",
           bot._quote_caption({"author": {"screen_name": "ali",
                                            "name": "Ali"}}) == "نقل قول از @ali")
@@ -1457,7 +1457,7 @@ def test_quote_helpers():
          "text": "متن نقل قول"})
     check("guest note names the author", "@ali" in note)
     check("guest note carries the quote text", "متن نقل قول" in note)
-    check("guest note fences the quote text", "```\nمتن نقل قول\n```" in note)
+    check("guest note fences the quote text", "```متن نقل قول```" in note)
     check("guest note never points at PV", "پیوی" not in note)
     check("guest note with empty quote text",
           bot._quote_text_note({"author": {"screen_name": "ali"},
