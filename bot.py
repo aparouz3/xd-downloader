@@ -1321,9 +1321,10 @@ def _caption_html(text: str | None) -> str | None:
 
 
 def _quote_main_caption(qcap: str | None, main_cap: str | None,
+                        qauthor: str | None = None,
                         limit: int = 1024) -> str:
-    """Quote text (wrapped in triple-backtick fences), then a ``--`` line,
-    then the MAIN post text.
+    """MAIN post text, then a ``--`` line, then the quote text inside
+    triple-backtick fences with the quote author's handle first in the box.
 
     The main post caption is ALWAYS kept whole; the quote text (often a long
     note tweet) is trimmed to whatever budget is left so Telegram's caption
@@ -1331,6 +1332,9 @@ def _quote_main_caption(qcap: str | None, main_cap: str | None,
     """
     qcap = (qcap or "").strip()
     main_cap = (main_cap or "").strip()
+    qauthor = (qauthor or "").strip()
+    if qauthor:
+        qcap = f"{qauthor}\n{qcap}" if qcap else qauthor
     fence = ("```\n", "\n```")
     if not qcap:
         return main_cap[:limit]
@@ -1345,7 +1349,7 @@ def _quote_main_caption(qcap: str | None, main_cap: str | None,
         return main_cap[:limit]
     if len(qcap) > room:
         qcap = qcap[:room - 1].rstrip() + "…"
-    return fence[0] + qcap + fence[1] + sep + main_cap
+    return main_cap + sep + fence[0] + qcap + fence[1]
 
 
 def _quote_photo_keys(quote: dict) -> tuple[str, list[str]]:
@@ -3516,7 +3520,10 @@ def _guest_fetch(url: str, note: str) -> dict:
             if qphotos or qvariant:
                 qcap = sanitize_caption(qquote.get("text") or "")
                 main_cap = own or sanitize_caption(x_tweet_caption(tid))
-                cap = _quote_main_caption(qcap, main_cap)
+                qa = qquote.get("author") or {}
+                qauthor = (f"@{qa['screen_name']}" if qa.get("screen_name")
+                           else str(qa.get("name") or ""))
+                cap = _quote_main_caption(qcap, main_cap, qauthor)
                 if qphotos:
                     return {"kind": "photo", "url": qphotos[0]["url"],
                             "source_url": url,

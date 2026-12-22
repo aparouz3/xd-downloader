@@ -1161,10 +1161,10 @@ def test_x_slides_and_usage_limits():
                   qw.get("kind") == "video")
             check("quote video url used",
                   qw.get("url") == "https://video/q-720.mp4")
-            check("quote caption then -- then main",
+            check("main caption then -- then fenced quote with author",
                   qw.get("caption")
-                  == "```\na character so well written\n```\n--\n"
-                     "This song screams Reiner.")
+                  == "This song screams Reiner.\n--\n```\n@rue_story\n"
+                     "a character so well written\n```")
             # Quote with NO media at all → our rendered card image + main
             # caption; if rendering/publishing fails, X's OG card URL.
             bot.fetch_x_tweet = lambda tid: {"tweet": {
@@ -1435,12 +1435,15 @@ def test_quote_helpers():
     long_q = "x" * 2000
     joined = bot._quote_main_caption(long_q, "MAIN TEXT")
     check("long quote keeps the main caption",
-          joined.endswith("\n--\nMAIN TEXT"))
+          joined.startswith("MAIN TEXT\n--\n"))
     check("long quote caption fits telegram cap", len(joined) <= 1024)
     check("long quote text trimmed with ellipsis",
-          joined.startswith("```\nx") and "…" in joined)
+          joined.endswith("…\n```") and "```\nx" in joined)
     check("quote join short",
-          bot._quote_main_caption("Q", "M") == "```\nQ\n```\n--\nM")
+          bot._quote_main_caption("Q", "M") == "M\n--\n```\nQ\n```")
+    check("quote join puts author inside the box",
+          bot._quote_main_caption("Q", "M", "@ali")
+          == "M\n--\n```\n@ali\nQ\n```")
     check("quote join without quote",
           bot._quote_main_caption("", "M") == "M")
     check("quote join without main",
