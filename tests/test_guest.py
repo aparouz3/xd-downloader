@@ -142,30 +142,43 @@ def test_deep_link_flow():
 
 
 def test_no_url_and_reply():
+    bot.GUEST_DELIVER = False
     bot.GUEST_LAST.clear()
+    bot.GUEST_TOKENS.clear()
     fake = FakeBot()
     ctx = SimpleNamespace(bot=fake)
     run(bot._handle_guest(mk_update("@xdbot hello there"), ctx))
-    # Mention with no link → a short hint in the guest chat (not silence).
-    check("no-url hint reply", len(fake.calls) == 1)
+    # Bare mention, no link anywhere → short hint (not silence).
+    check("bare mention hint", len(fake.calls) == 1)
     hint = fake.calls[0][1].input_message_content.message_text
     check("hint asks for a link", "لینک" in hint)
-    # The hint must NOT consume the cooldown: fixing the message and
-    # mentioning again with a link right away delivers immediately.
-    run(bot._handle_guest(
-        mk_update("@xdbot https://example.com/ok"), ctx))
-    check("corrected mention right after hint works", len(fake.calls) == 2)
-    check("corrected mention stores a token", len(bot.GUEST_TOKENS) == 1)
+    # Fixing the mention with a link right after works (hint does NOT
+    # consume the cooldown).
+    run(bot._handle_guest(mk_update("@xdbot https://example.com/ok"), ctx))
+    check("corrected mention delivers", len(fake.calls) == 2)
+    check("corrected mention stores token", len(bot.GUEST_TOKENS) == 1)
 
+    # Mention while REPLYING to a message that holds a link → that replied
+    # link is processed.
     bot.GUEST_LAST.clear()
     bot.GUEST_TOKENS.clear()
     fake = FakeBot()
     run(bot._handle_guest(
         mk_update("@xdbot", reply_text="watch https://example.com/replied"),
         SimpleNamespace(bot=fake)))
-    # Item 2: links in the replied-to post are never scanned; no token.
-    check("replied link never used", bot.GUEST_TOKENS == {})
-    check("mention without own link only hints", len(fake.calls) == 1)
+    check("replied link is used", len(bot.GUEST_TOKENS) == 1)
+    check("replied link delivered", len(fake.calls) == 1)
+
+    # Replying to a message with NO link in it (e.g. the bot's own media
+    # reply) → completely silent.
+    bot.GUEST_LAST.clear()
+    bot.GUEST_TOKENS.clear()
+    fake = FakeBot()
+    run(bot._handle_guest(
+        mk_update("@xdbot", reply_text="hello, no link here"),
+        SimpleNamespace(bot=fake)))
+    check("reply-to-non-link stays silent", len(fake.calls) == 0)
+    check("no token for non-link reply", bot.GUEST_TOKENS == {})
 
 
 def test_access_rules():
@@ -1097,7 +1110,12 @@ def test_x_slides_and_usage_limits():
               work.get("url") == "https://pbs/p1.jpg")
         bot.x_media_items = lambda tid: [items[0]]
         single = bot._guest_fetch("https://x.com/u/status/123", "")
-        check("guest X single has no mosaic items", "items" not in single)
+        # A single photo still carries its slide list so a quote can ride
+        # along as an extra mosaic cell.
+        check("guest X single carries one item for the quote path",
+              len(single.get("items") or []) == 1)
+        check("guest X single reply shows the slide",
+              single.get("url") == "https://pbs/p1.jpg")
     finally:
         bot.x_media_items = orig_media
         bot.x_thread_media_items = orig_thread
@@ -1352,65 +1370,81 @@ def test_quote_helpers():
 
 
 def test_guest_mosaic_includes_quote():
-    """Photos + quote in guest mode => quote card becomes a mosaic cell."""
+    """Photos + quote in guest mode => quote card becomes a mosaic cell.
+    Works for a SINGLE photo too (quote rides as the 2nd cell)."""
     orig_fetch, orig_stills, orig_compose, orig_publish, orig_qcard = (
         bot._guest_fetch, bot._mosaic_stills, bot._compose_mosaic,
         bot.publish_public_file, bot.fetch_quote_card)
-    seen = {}
     try:
         bot.GUEST_DELIVER = True
         bot.GUEST_ALLOWED_IDS = {777, bot.ALLOWED_USER_ID}
-        bot._guest_fetch = lambda u, n: {
-            "kind": "photo", "url": "https://cdn.example/0.jpg",
-            "items": [{"type": "photo", "url": "https://cdn.example/0.jpg"},
-                      {"type": "photo", "url": "https://cdn.example/1.jpg"}],
-            "caption": "متن پست اصلی",
-            "qstate": "ok",
-            "quote": {"id": "1946729843485508000",
-                      "author": {"screen_name": "ali", "name": "Ali"},
-                      "text": "سلام% unおめでとう",
-                      "media": {"all": [{
-                          "type": "photo", "id": "1946729826708242432",
-                          "url": "https://pbs.twimg.com/media/GwQsdpKaQAA5CBK.jpg?name=orig"}]}},
-        }
 
         def fake_fetch_card(quote, out_path):
             open(out_path, "wb").write(b"QJPEG")
             return True
 
-        def fake_stills(items, tmpdir):
-            seen["n"] = len(items)
-            return [os.path.join(tmpdir, f"{i}.jpg") for i in range(len(items))]
-
         def fake_compose(stills, out):
-            seen["compose_stills"] = list(stills)
             open(out, "wb").write(b"JPEGGRID")
             return True
 
         def fake_publish(path):
             return "https://pub.example/mosaic.jpg", "mosaic.jpg"
 
-        bot._mosaic_stills = fake_stills
         bot._compose_mosaic = fake_compose
         bot.publish_public_file = fake_publish
         bot.fetch_quote_card = fake_fetch_card
-        fake = DeliverBot()
-        bot.GUEST_LAST.clear()
 
-        async def scenario():
-            await bot._handle_guest(mk_update("@xdbot https://example.com/m",
-                                              uid=777),
-                                    SimpleNamespace(bot=fake))
-            for t in list(bot._GUEST_TASKS):
-                await t
+        quote = {"id": "1946729843485508000",
+                 "author": {"screen_name": "ali", "name": "Ali"},
+                 "text": "سلام% unおめでとう",
+                 "media": {"all": [{
+                     "type": "photo", "id": "1946729826708242432",
+                     "url": "https://pbs.twimg.com/media/GwQsdpKaQAA5CBK.jpg?name=orig"}]}}
 
-        run(scenario())
-        check("mosaic quote: quote card became a cell",
-              any(p.endswith("quote.jpg")
-                  for p in seen.get("compose_stills", [])))
-        check("mosaic quote: both main slides kept", seen.get("n") == 2)
-        check("mosaic quote: media edit has inline id",
-              any(m[2] is not None for m in fake.media_edits))
+        def scenario(n_photos, label):
+            seen = {}
+            bot._guest_fetch = lambda u, n: {
+                "kind": "photo", "url": "https://cdn.example/0.jpg",
+                "items": [{"type": "photo",
+                           "url": f"https://cdn.example/{i}.jpg"}
+                          for i in range(n_photos)],
+                "caption": "متن پست اصلی",
+                "qstate": "ok", "quote": quote,
+            }
+
+            def fake_stills(items, tmpdir):
+                seen["n"] = len(items)
+                return [os.path.join(tmpdir, f"{i}.jpg")
+                        for i in range(len(items))]
+
+            def fake_compose2(stills, out):
+                seen["compose_stills"] = list(stills)
+                open(out, "wb").write(b"JPEGGRID")
+                return True
+
+            bot._mosaic_stills = fake_stills
+            bot._compose_mosaic = fake_compose2
+            fake = DeliverBot()
+            bot.GUEST_LAST.clear()
+            bot.GUEST_INFLIGHT.clear(); bot.FILE_CACHE.clear()
+
+            async def run_scenario():
+                await bot._handle_guest(
+                    mk_update("@xdbot https://example.com/m", uid=777),
+                    SimpleNamespace(bot=fake))
+                for t in list(bot._GUEST_TASKS):
+                    await t
+
+            run(run_scenario())
+            check(f"{label}: quote card became a cell",
+                  any(p.endswith("quote.jpg")
+                      for p in seen.get("compose_stills", [])))
+            check(f"{label}: main slides kept", seen.get("n") == n_photos)
+            check(f"{label}: media edit has inline id",
+                  any(m[2] is not None for m in fake.media_edits))
+
+        scenario(2, "multi-photo quote")
+        scenario(1, "single-photo quote")
     finally:
         bot._guest_fetch = orig_fetch
         bot._mosaic_stills = orig_stills
@@ -1447,6 +1481,11 @@ def test_guest_video_quote_note():
                   needle in joined)
             check(f"guest video single inline edit ({needle})",
                   len(fake.media_edits) == 1)
+            if needle == "نقل قول از @ali":
+                check("guest video caption carries the quote text",
+                      "نقل قول ex" in joined)
+                check("guest video caption has no PV pointer",
+                      "پیوی" not in joined)
 
         okq = {"author": {"screen_name": "ali", "name": "Ali"},
                "text": "نقل قول ex", "media": {"all": []}}

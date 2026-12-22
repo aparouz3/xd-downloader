@@ -3017,12 +3017,18 @@ def cached_guest_result(url: str, result_id: str):
 
 
 def guest_source(msg) -> tuple[str | None, str]:
-    """URL + raw text from the mention's OWN message only (text/caption +
-    entities incl. text_link). The replied-to post is NEVER scanned (item 2)."""
+    """URL + raw text from the mention's own message; if it has no link of
+    its own, fall back to the message being replied to (mention while
+    replying to a link post = process that link)."""
     raw = msg.text or msg.caption or ""
     links = _links_in_message(msg)
     if links:
         return links[0], raw
+    rep = getattr(msg, "reply_to_message", None)
+    if rep is not None:
+        rlinks = _links_in_message(rep)
+        if rlinks:
+            return rlinks[0], raw
     return None, raw
 
 
@@ -3215,10 +3221,10 @@ def _guest_fetch(url: str, note: str) -> dict:
                 work["quote"] = qquote
             elif qstate == "unavailable":
                 work["quote_unavailable"] = True
-            if len(items) > 1:
-                # Guest replies hold one media item only — the caller stacks
-                # these into a single mosaic grid instead of dropping slides.
-                work["items"] = items
+            # Always carry the slide list: a single-photo post with a quote
+            # still needs the mosaic path so the quote image rides along as
+            # an extra cell.
+            work["items"] = items
             return work
         variant = _pick_x_video_variant(x_video_variants(tid))
         if variant:
@@ -3725,16 +3731,18 @@ async def _guest_deliver(ctx, url: str, note: str,
         # video, nothing animated — with the deep-link button kept attached so
         # the real album can still be fetched in the private chat.
         items = work.get("items") or []
-        if len(items) > 1:
-            notice = (f"📸 {len(items)} اسلاید — تصویر موزاییکی؛ آلبوم کامل "
-                      f"با دکمهٔ «📥 دریافت در پیوی» زیر همین پیام ⬇️")
-            work["caption"] = _link_safe_truncate(
-                notice + ("\n\n" + work["caption"] if work.get("caption") else ""))
+        kind = work.get("kind")
+        if len(items) > 1 or (work.get("qstate") == "ok" and kind == "photo"):
+            if len(items) > 1:
+                notice = (f"📸 {len(items)} اسلاید — تصویر موزاییکی؛ آلبوم کامل "
+                          f"با دکمهٔ «📥 دریافت در پیوی» زیر همین پیام ⬇️")
+                work["caption"] = _link_safe_truncate(
+                    notice + ("\n\n" + work["caption"] if work.get("caption") else ""))
             if await _guest_mosaic_deliver(ctx, inline_message_id, work,
                                            reply_markup):
                 return
-            log.info("guest carousel: %d slides, mosaic unavailable — "
-                     "showing slide 1 only", len(items))
+            log.info("guest mosaic path: %d item(s), unavailable — "
+                     "showing slide 1 with quote note", len(items))
         await _guest_upgrade(ctx, inline_message_id, work,
                              reply_markup=reply_markup)
     except Exception:
@@ -3777,10 +3785,11 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     now = time.time()
     url, raw = guest_source(msg)
     if not url:
-        # Mention with no link of its own: answer a short hint. This does NOT
-        # consume the per-user cooldown, so fixing the message and mentioning
-        # again with a link right away works.
-        if now - GUEST_LAST.get(user.id, 0.0) >= GUEST_COOLDOWN:
+        # Bare mention with no link anywhere → short hint. Replying to a
+        # message that has no link in it (e.g. the bot's own media reply)
+        # stays completely silent.
+        replied = getattr(msg, "reply_to_message", None)
+        if replied is None and now - GUEST_LAST.get(user.id, 0.0) >= GUEST_COOLDOWN:
             await _guest_reply(
                 ctx, msg,
                 "🔗 لینک پست/توییت رو همراه منشن بفرست تا همین‌جا نمایشش بدم.")
