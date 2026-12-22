@@ -1144,6 +1144,20 @@ def test_x_slides_and_usage_limits():
                   qw.get("caption")
                   == "a character so well written\n--\n"
                      "This song screams Reiner.")
+            # Quote with NO media at all → X's post card image + main caption.
+            bot.fetch_x_tweet = lambda tid: {"tweet": {
+                "text": "آره ولی این دیسه پر بود", "media": {},
+                "quote": {"type": "status", "id": "555",
+                          "text": "انارهاتون رو Dune کردید؟",
+                          "author": {"screen_name": "kihulk"},
+                          "media": {}}}}
+            bot.x_tweet_caption = lambda tid: "آره ولی این دیسه پر بود"
+            cw = bot._guest_fetch("https://x.com/u/status/123", "")
+            check("text-only quote becomes a post card image",
+                  cw.get("kind") == "photo"
+                  and cw.get("url") == "https://jf.x.com/images/post/555.png")
+            check("post card carries the main caption",
+                  cw.get("caption") == "آره ولی این دیسه پر بود")
         finally:
             bot.fetch_x_tweet = orig_fx
     finally:

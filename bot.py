@@ -1161,26 +1161,44 @@ def _quote_photo_keys(quote: dict) -> tuple[str, list[str]]:
 def fetch_quote_card(quote: dict, out_path: str) -> bool:
     """Save the quoted tweet's photos as one JPEG at ``out_path``.
 
-    Uses fxtwitter's mosaic (tweet-images) endpoint directly. Returns False
-    when the quote has no photos or the fetch fails; the caller still sends
-    the main tweet and a short note instead.
+    Uses fxtwitter's mosaic (tweet-images) endpoint directly; when the quote
+    has no photos at all, falls back to X's own rendered post card
+    (jf.x.com/images/post/<id>.png) so even a text-only quote still shows
+    up as an image. Returns False when neither works.
     """
     tid, keys = _quote_photo_keys(quote)
-    if not tid or not keys:
-        log.info("quote card skipped: no tweet id or photos for %s",
-                 quote.get("id"))
+    if tid and keys:
+        url = ("https://mosaic.fxtwitter.com/jpeg/" + tid + "/"
+               + "/".join(keys[:6]))
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+            with urllib.request.urlopen(req, timeout=45) as r:
+                data = r.read()
+            if data.startswith(b"\xff\xd8\xff"):
+                tmp = out_path + ".part"
+                with open(tmp, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp, out_path)
+                return True
+            log.info("quote card fetch returned non-JPEG (%s, %d bytes)",
+                     url, len(data))
+        except Exception as exc:  # noqa: BLE001
+            log.info("quote card fetch failed (%s): %s", url, exc)
+    if not tid:
+        log.info("quote card skipped: no tweet id for %s", quote.get("id"))
         return False
-    url = ("https://mosaic.fxtwitter.com/jpeg/" + tid + "/"
-           + "/".join(keys[:6]))
+    # Text-only (or photo-less) quote: X's own post card image.
+    url = f"https://jf.x.com/images/post/{tid}.png"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
         with urllib.request.urlopen(req, timeout=45) as r:
             data = r.read()
     except Exception as exc:  # noqa: BLE001
-        log.info("quote card fetch failed (%s): %s", url, exc)
+        log.info("quote post-card fetch failed (%s): %s", url, exc)
         return False
-    if not data.startswith(b"\xff\xd8\xff"):
-        log.info("quote card fetch returned non-JPEG (%s, %d bytes)",
+    if not (data.startswith(b"\x89PNG\r\n\x1a\n")
+            or data.startswith(b"\xff\xd8\xff")):
+        log.info("quote post-card returned non-image (%s, %d bytes)",
                  url, len(data))
         return False
     try:
@@ -3292,6 +3310,17 @@ def _guest_fetch(url: str, note: str) -> dict:
                             "duration": qvariant.get("duration") or 0,
                             "caption": _link_safe_truncate(cap),
                             "quote_shown": True}
+            # Quote has no media at all → show it as X's own rendered post
+            # card image, with the MAIN post caption underneath.
+            qid = str(qquote.get("id") or "").strip()
+            if re.fullmatch(r"\d+", qid):
+                main_cap = own or sanitize_caption(x_tweet_caption(tid))
+                qcap = sanitize_caption(qquote.get("text") or "")
+                return {"kind": "photo",
+                        "url": f"https://jf.x.com/images/post/{qid}.png",
+                        "source_url": url, "direct": True,
+                        "caption": _link_safe_truncate(main_cap or qcap),
+                        "quote_shown": True}
         # text-only post: the "media" is the post text itself
         thread = x_thread_texts(tid)
         body = ("\n\n".join(thread) if thread
@@ -3635,10 +3664,15 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
             # image-only posts, so pull the exact slide instead.
             headers = {"User-Agent": BROWSER_UA}
             headers.update(work.get("headers") or {})
+            if kind == "video":
+                ext = ".mp4"
+            elif (work.get("url") or "").split("?", 1)[0].lower().endswith(".png"):
+                ext = ".png"
+            else:
+                ext = ".jpg"
             dest = os.path.join(
                 DOWNLOAD_DIR,
-                "guest_" + secrets.token_hex(8)
-                + (".mp4" if kind == "video" else ".jpg"))
+                "guest_" + secrets.token_hex(8) + ext)
             try:
                 req = urllib.request.Request(work["url"], headers=headers)
                 with urllib.request.urlopen(req, timeout=90) as r, open(dest, "wb") as fh:
