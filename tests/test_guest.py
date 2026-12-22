@@ -1117,6 +1117,27 @@ def test_x_slides_and_usage_limits():
         check("guest X single reply shows the slide",
               single.get("url") == "https://pbs/p1.jpg")
 
+        # Main post photos AND quote photos → quote rides as our screenshot
+        # card (quote_card flag); caption stays the main post text only.
+        orig_fx2 = bot.fetch_x_tweet
+        try:
+            bot.x_media_items = lambda tid: items
+            bot.x_tweet_caption = lambda tid: "main text"
+            bot.fetch_x_tweet = lambda tid: {"tweet": {
+                "text": "main text", "media": {},
+                "quote": {"type": "status", "id": "777",
+                          "text": "quote text",
+                          "author": {"screen_name": "qq"},
+                          "media": {"photos": [
+                              {"url": "https://pbs/q.jpg"}]}}}}
+            both = bot._guest_fetch("https://x.com/u/status/123", "")
+            check("both-photo post flags quote_card",
+                  both.get("quote_card") is True)
+            check("both-photo post caption is main text only",
+                  both.get("caption") == "main text")
+        finally:
+            bot.fetch_x_tweet = orig_fx2
+
         # Main post has NO media but its QUOTE carries a video → send the
         # quote's video, caption = quote text + "\n--\n" + main text.
         orig_fx = bot.fetch_x_tweet
@@ -1453,6 +1474,7 @@ def test_guest_mosaic_includes_quote():
     orig_fetch, orig_stills, orig_compose, orig_publish, orig_qcard = (
         bot._guest_fetch, bot._mosaic_stills, bot._compose_mosaic,
         bot.publish_public_file, bot.fetch_quote_card)
+    orig_render = bot.render_quote_card
     try:
         bot.GUEST_DELIVER = True
         bot.GUEST_ALLOWED_IDS = {777, bot.ALLOWED_USER_ID}
@@ -1479,15 +1501,22 @@ def test_guest_mosaic_includes_quote():
                      "type": "photo", "id": "1946729826708242432",
                      "url": "https://pbs.twimg.com/media/GwQsdpKaQAA5CBK.jpg?name=orig"}]}}
 
-        def scenario(n_photos, label):
+        def fake_render(quote, out_path):
+            seen_render.append(out_path)
+            open(out_path, "wb").write(b"PNGRENDER")
+            return True
+
+        seen_render = []
+
+        def scenario(n_photos, label, caption="متن پست اصلی"):
             seen = {}
             bot._guest_fetch = lambda u, n: {
                 "kind": "photo", "url": "https://cdn.example/0.jpg",
                 "items": [{"type": "photo",
                            "url": f"https://cdn.example/{i}.jpg"}
                           for i in range(n_photos)],
-                "caption": "متن پست اصلی",
-                "qstate": "ok", "quote": quote,
+                "caption": caption,
+                "qstate": "ok", "quote": quote, "quote_card": True,
             }
 
             def fake_stills(items, tmpdir):
@@ -1502,6 +1531,9 @@ def test_guest_mosaic_includes_quote():
 
             bot._mosaic_stills = fake_stills
             bot._compose_mosaic = fake_compose2
+            bot.render_quote_card = fake_render
+            seen_card = []
+            bot.fetch_quote_card = lambda q, p: seen_card.append(p) or False
             fake = DeliverBot()
             bot.GUEST_LAST.clear()
             bot.GUEST_INFLIGHT.clear(); bot.FILE_CACHE.clear()
@@ -1514,21 +1546,31 @@ def test_guest_mosaic_includes_quote():
                     await t
 
             run(run_scenario())
-            check(f"{label}: quote card became a cell",
-                  any(p.endswith("quote.jpg")
+            check(f"{label}: rendered quote card became a cell",
+                  any(str(p).endswith("quote.png")
                       for p in seen.get("compose_stills", [])))
+            check(f"{label}: quote raw photos not used as a cell",
+                  not seen_card)
             check(f"{label}: main slides kept", seen.get("n") == n_photos)
             check(f"{label}: media edit has inline id",
                   any(m[2] is not None for m in fake.media_edits))
+            got = fake.media_edits[0][0].caption if fake.media_edits else None
+            if caption:
+                check(f"{label}: caption is the main post text only",
+                      got == caption)
+            else:
+                check(f"{label}: empty caption stays empty", got is None)
 
         scenario(2, "multi-photo quote")
         scenario(1, "single-photo quote")
+        scenario(2, "no-caption quote", caption="")
     finally:
         bot._guest_fetch = orig_fetch
         bot._mosaic_stills = orig_stills
         bot._compose_mosaic = orig_compose
         bot.publish_public_file = orig_publish
         bot.fetch_quote_card = orig_qcard
+        bot.render_quote_card = orig_render
         bot.GUEST_DELIVER = False
         bot.GUEST_INFLIGHT.clear(); bot.FILE_CACHE.clear()
 

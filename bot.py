@@ -3400,6 +3400,12 @@ def _guest_fetch(url: str, note: str) -> dict:
             work["qstate"] = qstate
             if qstate == "ok":
                 work["quote"] = qquote
+                qitems = _x_items_from_tweet(qquote) if qquote else []
+                if any(i["type"] == "photo" for i in qitems):
+                    # Main post has photos AND the quote has photos too: the
+                    # quote always rides as our rendered screenshot card,
+                    # merged with the main images (never its raw slides).
+                    work["quote_card"] = True
             elif qstate == "unavailable":
                 work["quote_unavailable"] = True
             # Always carry the slide list: a single-photo post with a quote
@@ -3594,10 +3600,22 @@ async def _guest_mosaic_deliver(ctx, inline_message_id: str | None, work: dict,
         stills = await asyncio.to_thread(_mosaic_stills, items, tmpdir)
         if work.get("qstate") == "ok" and work.get("quote"):
             qcard = os.path.join(tmpdir, "quote.jpg")
-            if await asyncio.to_thread(fetch_quote_card, work["quote"],
-                                       qcard):
+            okq = False
+            if work.get("quote_card"):
+                # Photos in BOTH main post and quote: the quote is always
+                # our own screenshot-style rendered card, never its raw
+                # slides, and it merges into the main images' mosaic.
+                qcard = os.path.join(tmpdir, "quote.png")
+                okq = await asyncio.to_thread(render_quote_card,
+                                              work["quote"], qcard)
+                if not okq:
+                    qcard = os.path.join(tmpdir, "quote.jpg")
+            if not okq:
+                okq = await asyncio.to_thread(fetch_quote_card,
+                                              work["quote"], qcard)
+            if okq:
                 stills.append(qcard)
-                log.info("mosaic: quote image added as a cell")
+                log.info("mosaic: quote card added as a cell")
         if len(stills) < 2:
             log.info("mosaic: only %d usable slide(s)", len(stills))
             return False
@@ -3970,7 +3988,10 @@ async def _guest_deliver(ctx, url: str, note: str,
         items = work.get("items") or []
         kind = work.get("kind")
         if len(items) > 1 or (work.get("qstate") == "ok" and kind == "photo"):
-            if len(items) > 1:
+            # Caption is ONLY the main post text (empty when it has none):
+            # the slide-count notice would ruin that on the merged
+            # main-images + quote-card grid.
+            if len(items) > 1 and not work.get("quote_card"):
                 notice = (f"📸 {len(items)} اسلاید — تصویر موزاییکی؛ آلبوم کامل "
                           f"با دکمهٔ «📥 دریافت در پیوی» زیر همین پیام ⬇️")
                 work["caption"] = _link_safe_truncate(
