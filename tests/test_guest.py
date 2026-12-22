@@ -146,17 +146,26 @@ def test_no_url_and_reply():
     fake = FakeBot()
     ctx = SimpleNamespace(bot=fake)
     run(bot._handle_guest(mk_update("@xdbot hello there"), ctx))
-    # Item 2: mention with no link → nothing sent at all.
-    check("no-url stays silent", len(fake.calls) == 0)
+    # Mention with no link → a short hint in the guest chat (not silence).
+    check("no-url hint reply", len(fake.calls) == 1)
+    hint = fake.calls[0][1].input_message_content.message_text
+    check("hint asks for a link", "لینک" in hint)
+    # The hint must NOT consume the cooldown: fixing the message and
+    # mentioning again with a link right away delivers immediately.
+    run(bot._handle_guest(
+        mk_update("@xdbot https://example.com/ok"), ctx))
+    check("corrected mention right after hint works", len(fake.calls) == 2)
+    check("corrected mention stores a token", len(bot.GUEST_TOKENS) == 1)
 
     bot.GUEST_LAST.clear()
+    bot.GUEST_TOKENS.clear()
     fake = FakeBot()
     run(bot._handle_guest(
         mk_update("@xdbot", reply_text="watch https://example.com/replied"),
         SimpleNamespace(bot=fake)))
-    # Item 2: links in the replied-to post are never scanned; no reply.
-    check("replied message ignored", len(fake.calls) == 0)
-    check("no token from reply", bot.GUEST_TOKENS == {})
+    # Item 2: links in the replied-to post are never scanned; no token.
+    check("replied link never used", bot.GUEST_TOKENS == {})
+    check("mention without own link only hints", len(fake.calls) == 1)
 
 
 def test_access_rules():
@@ -1326,9 +1335,16 @@ def test_quote_helpers():
           bot._quote_caption({"author": {"name": "آقا urgent"}}) ==
           "نقل قول از آقا urgent")
     check("quote caption none", bot._quote_caption(None) == "نقل قول")
-    check("video note names the author",
-          "@ali" in bot._quote_text_note(
-              {"author": {"screen_name": "ali", "name": "Ali"}}))
+    note = bot._quote_text_note(
+        {"author": {"screen_name": "ali", "name": "Ali"},
+         "text": "متن نقل قول"})
+    check("guest note names the author", "@ali" in note)
+    check("guest note carries the quote text", "متن نقل قول" in note)
+    check("guest note never points at PV", "پیوی" not in note)
+    check("guest note with empty quote text",
+          bot._quote_text_note({"author": {"screen_name": "ali"},
+                                "text": ""}) ==
+          "↪️ این پست نقل قول از @ali دارد")
     check("unavailable note",
           "موجود نیست" in bot._quote_text_note(None))
     check("append note", bot._quote_append("base", "add") == "base\n\nadd")

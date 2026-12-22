@@ -1107,17 +1107,16 @@ def _quote_caption(quote: dict | None) -> str:
 
 
 def _quote_text_note(quote: dict | None) -> str:
-    """One-line Persian note under a guest video that carries a quote."""
+    """Guest caption note: attribution + the quote's own text, inline."""
     if not isinstance(quote, dict):
         return "↪️ نقل قول این پست موجود نیست (حذف‌شده یا محتوای خصوصی)."
     author = quote.get("author") or {}
     screen = author.get("screen_name") or ""
     name = author.get("name") or ""
     who = f"@{screen}" if screen else (name or "ناشناس")
-    return (
-        f"↪️ این پست نقل قول از {who} دارد. "
-        f"تصویر نقل قول همراه با پست اصلی توی پیوی (دکمهٔ زیر)."
-    )
+    qtext = (quote.get("text") or "").strip()
+    head = f"↪️ این پست نقل قول از {who} دارد"
+    return f"{head}\n\n{qtext}" if qtext else head
 
 
 def _quote_append(base: str | None, add: str) -> str:
@@ -1182,59 +1181,19 @@ def fetch_quote_card(quote: dict, out_path: str) -> bool:
 
 
 async def _send_quote_after(ctx, chat_id: int, tweet_id: str) -> None:
-    """After the main X media went out: attach the quote card, or a short
-    note that the quote is unavailable. Never blocks the main delivery."""
+    """Quote delivery is guest-mode only: send NOTHING extra to any chat.
+
+    The quote lives in the guest reply itself (mosaic cell for photos, inline
+    quote text in the caption for video). Nothing is pushed to the private
+    chat — the «دریافت در پیوی» button stays as an explicit opt-in only.
+    """
     try:
-        qstate, qquote = await asyncio.to_thread(x_quote_state, tweet_id)
+        qstate, _qquote = await asyncio.to_thread(x_quote_state, tweet_id)
     except Exception:  # noqa: BLE001
         log.exception("quote state lookup failed for %s", tweet_id)
         return
-    if qstate == "none":
-        return
-    if qstate == "unavailable":
-        try:
-            await ctx.bot.send_message(
-                chat_id,
-                "↪️ نقل قول این پست موجود نیست (حذف‌شده یا محتوای خصوصی).",
-            )
-        except Exception:  # noqa: BLE001
-            log.exception("quote-unavailable note failed")
-        return
-    if not qquote:
-        return
-    card_dir = tempfile.mkdtemp(prefix="xd-quote-")
-    card = os.path.join(card_dir, "quote.jpg")
-    try:
-        ok = await asyncio.to_thread(fetch_quote_card, qquote, card)
-    except Exception:  # noqa: BLE001
-        log.exception("quote card fetch failed for %s", tweet_id)
-        ok = False
-    if not ok:
-        # Quoted tweet has no photo (or fxtwitter mosaic failed): still let
-        # the quote reach PV as a short text note instead of silence.
-        try:
-            author = qquote.get("author") or {}
-            name = author.get("name") or ""
-            screen = author.get("screen_name") or ""
-            qtext = (qquote.get("text") or "").strip()
-            note = f"↪️ نقل قول از @{screen}" if screen else "↪️ نقل قول"
-            if name:
-                note += f" — {name}"
-            if qtext:
-                note += f"\n\n{qtext}"
-            await ctx.bot.send_message(
-                chat_id, _link_safe_truncate(note, 900))
-        except Exception:  # noqa: BLE001
-            log.exception("quote fallback note failed for %s", tweet_id)
-        return
-    try:
-        with open(card, "rb") as fh:
-            await ctx.bot.send_photo(chat_id, photo=fh,
-                                     caption=_quote_caption(qquote))
-    except Exception:  # noqa: BLE001
-        log.exception("quote card send failed for %s", tweet_id)
-    finally:
-        shutil.rmtree(card_dir, ignore_errors=True)
+    log.info("quote (%s) for %s is guest-only; nothing sent to chat %s",
+             qstate, tweet_id, chat_id)
 
 
 def _media_int(value) -> int | None:
@@ -3556,8 +3515,9 @@ async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
     kind = work.get("kind")
     cap = work.get("caption") or None
     url = work.get("url", "")
-    # Quoted tweet: a single guest reply can hold one media item only, so
-    # the quote travels as a text note here and the full card in the PV.
+    # A single guest reply can hold one media item only, so the quote travels
+    # right here as a text note (author + quote text) — never as a pointer to
+    # the private chat.
     qstate = work.get("qstate")
     if qstate == "ok":
         cap = _quote_append(cap, _quote_text_note(work.get("quote")))
@@ -3804,7 +3764,7 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         log.info("guest chat info unavailable: %s", exc)
     if user is None or user.is_bot:
         return
-    if msg.chat.type not in ("private", "group", "supergroup"):
+    if msg.chat.type not in ("private", "group", "supergroup", "channel"):
         return
     if msg.chat.type != "private" and not GUEST_ALLOW_GROUPS:
         return
@@ -3815,6 +3775,16 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     now = time.time()
+    url, raw = guest_source(msg)
+    if not url:
+        # Mention with no link of its own: answer a short hint. This does NOT
+        # consume the per-user cooldown, so fixing the message and mentioning
+        # again with a link right away works.
+        if now - GUEST_LAST.get(user.id, 0.0) >= GUEST_COOLDOWN:
+            await _guest_reply(
+                ctx, msg,
+                "🔗 لینک پست/توییت رو همراه منشن بفرست تا همین‌جا نمایشش بدم.")
+        return
     if now - GUEST_LAST.get(user.id, 0.0) < GUEST_COOLDOWN:
         return
     GUEST_LAST[user.id] = now
@@ -3824,11 +3794,6 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await _guest_reply(ctx, msg, why)
         return
     note_attempt(user.id)
-
-    url, raw = guest_source(msg)
-    if not url:
-        # Item 2: mention/reply with no link of its own → stay silent.
-        return
 
     result_id = "g" + secrets.token_hex(4)
 
