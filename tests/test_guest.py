@@ -1459,6 +1459,13 @@ def test_quote_helpers():
     check("guest note carries the quote text", "متن نقل قول" in note)
     check("guest note fences the quote text", "```\nمتن نقل قول\n```" in note)
     check("pillow helper reports ready", bot._ensure_pillow() is True)
+    check("caption html wraps fences in <pre>",
+          bot._caption_html("```\nQ\n```\n--\nM") == "<pre>\nQ\n</pre>\n--\nM")
+    check("caption html escapes markup outside fence",
+          bot._caption_html("a < b") == "a &lt; b")
+    check("caption html closes a truncated fence",
+          bot._caption_html("```\nQ") == "<pre>\nQ</pre>")
+    check("caption html keeps None", bot._caption_html(None) is None)
     check("guest note never points at PV", "پیوی" not in note)
     check("guest note with empty quote text",
           bot._quote_text_note({"author": {"screen_name": "ali"},
@@ -1603,6 +1610,12 @@ def test_guest_video_quote_note():
                   needle in joined)
             check(f"guest video single inline edit ({needle})",
                   len(fake.media_edits) == 1)
+            if fake.media_edits:
+                m0 = fake.media_edits[0][0]
+                check(f"guest video caption parsed as HTML ({needle})",
+                      getattr(m0, "parse_mode", None) == "HTML")
+                check(f"guest video caption above media ({needle})",
+                      getattr(m0, "show_caption_above_media", None) is True)
             if needle == "نقل قول از @ali":
                 check("guest video caption carries the quote text",
                       "نقل قول ex" in joined)

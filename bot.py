@@ -1301,6 +1301,25 @@ def render_quote_card(quote: dict, out_path: str) -> bool:
         return False
 
 
+def _caption_html(text: str | None) -> str | None:
+    """Turn ```fenced``` quote blocks into <pre> for parse_mode=HTML.
+
+    Telegram only draws the code box when the caption is parsed as markup;
+    everything outside the fences is HTML-escaped. An unclosed fence (the
+    1024-char cut can eat the closing ```) still gets its </pre>.
+    """
+    if not text:
+        return text
+    parts = str(text).split("```")
+    out = []
+    for i, seg in enumerate(parts):
+        seg = html.escape(seg, quote=False)
+        if i % 2 == 1:
+            seg = "<pre>" + seg + "</pre>"
+        out.append(seg)
+    return "".join(out)
+
+
 def _quote_main_caption(qcap: str | None, main_cap: str | None,
                         limit: int = 1024) -> str:
     """Quote text (wrapped in triple-backtick fences), then a ``--`` line,
@@ -3675,9 +3694,10 @@ async def _guest_mosaic_deliver(ctx, inline_message_id: str | None, work: dict,
         if not pub_url:
             log.info("mosaic: could not publish the grid image")
             return False
-        media = InputMediaPhoto(media=pub_url,
-                                caption=_link_safe_truncate(cap, 1024),
-                                show_caption_above_media=True)
+        media = InputMediaPhoto(
+            media=pub_url,
+            caption=_caption_html(_link_safe_truncate(cap, 1024)),
+            parse_mode="HTML", show_caption_above_media=True)
         await ctx.bot.edit_message_media(
             media, inline_message_id=inline_message_id,
             reply_markup=reply_markup)
@@ -3839,15 +3859,18 @@ async def _guest_upgrade(ctx, inline_message_id: str | None, work: dict,
         await _guest_disk_deliver(ctx, inline_message_id, work, reply_markup)
         return
 
+    cap = _caption_html(cap)
     if kind == "video":
         media = InputMediaVideo(
-            media=url, caption=cap,
+            media=url, caption=cap, parse_mode="HTML",
+            show_caption_above_media=True,
             width=_media_int(work.get("width")),
             height=_media_int(work.get("height")),
             duration=_media_int(work.get("duration")),
             supports_streaming=True)
     elif kind == "photo":
-        media = InputMediaPhoto(media=url, caption=cap)
+        media = InputMediaPhoto(media=url, caption=cap, parse_mode="HTML",
+                                show_caption_above_media=True)
     else:
         return
     try:
@@ -3959,19 +3982,25 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                 reply_markup=reply_markup)
             return
 
+        cap = _caption_html(cap)
         if kind == "video":
             media = InputMediaVideo(
-                media=pub_url, caption=cap,
+                media=pub_url, caption=cap, parse_mode="HTML",
+                show_caption_above_media=True,
                 width=_media_int(work.get("width")),
                 height=_media_int(work.get("height")),
                 duration=_media_int(work.get("duration")),
                 supports_streaming=True)
         elif kind == "photo":
-            media = InputMediaPhoto(media=pub_url, caption=cap)
+            media = InputMediaPhoto(media=pub_url, caption=cap,
+                                    parse_mode="HTML",
+                                    show_caption_above_media=True)
         elif kind == "audio":
-            media = InputMediaAudio(media=pub_url, caption=cap)
+            media = InputMediaAudio(media=pub_url, caption=cap,
+                                    parse_mode="HTML")
         else:
-            media = InputMediaDocument(media=pub_url, caption=cap)
+            media = InputMediaDocument(media=pub_url, caption=cap,
+                                       parse_mode="HTML")
 
         await ctx.bot.edit_message_media(
             media, inline_message_id=inline_message_id,
