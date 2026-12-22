@@ -1137,6 +1137,29 @@ def _quote_append(base: str | None, add: str) -> str:
     return (base + "\n\n" + add) if base else add
 
 
+def _quote_main_caption(qcap: str | None, main_cap: str | None,
+                        limit: int = 1024) -> str:
+    """Quote text, then a ``--`` line, then the MAIN post text.
+
+    The main post caption is ALWAYS kept whole; the quote text (often a long
+    note tweet) is trimmed to whatever budget is left so Telegram's caption
+    cap never swallows the main text.
+    """
+    qcap = (qcap or "").strip()
+    main_cap = (main_cap or "").strip()
+    if not qcap:
+        return main_cap[:limit]
+    if not main_cap:
+        return qcap[:limit]
+    sep = "\n--\n"
+    room = limit - len(main_cap) - len(sep)
+    if room < 20:
+        return main_cap[:limit]
+    if len(qcap) > room:
+        qcap = qcap[:room - 1].rstrip() + "…"
+    return qcap + sep + main_cap
+
+
 def _quote_photo_keys(quote: dict) -> tuple[str, list[str]]:
     """Quote tweet id + photo media keys used to pull its images.
 
@@ -3293,10 +3316,7 @@ def _guest_fetch(url: str, note: str) -> dict:
             if qphotos or qvariant:
                 qcap = sanitize_caption(qquote.get("text") or "")
                 main_cap = own or sanitize_caption(x_tweet_caption(tid))
-                if qcap and main_cap:
-                    cap = qcap + "\n--\n" + main_cap
-                else:
-                    cap = qcap or main_cap
+                cap = _quote_main_caption(qcap, main_cap)
                 if qphotos:
                     return {"kind": "photo", "url": qphotos[0]["url"],
                             "source_url": url,

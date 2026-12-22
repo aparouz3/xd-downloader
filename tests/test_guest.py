@@ -1390,6 +1390,21 @@ def test_quote_state():
 
 
 def test_quote_helpers():
+    # quote text + "--" + main text; the MAIN caption always survives the
+    # Telegram 1024-char caption cap, even for long note-tweet quotes.
+    long_q = "x" * 2000
+    joined = bot._quote_main_caption(long_q, "MAIN TEXT")
+    check("long quote keeps the main caption",
+          joined.endswith("\n--\nMAIN TEXT"))
+    check("long quote caption fits telegram cap", len(joined) <= 1024)
+    check("long quote text trimmed with ellipsis",
+          joined.startswith("x") and "…" in joined)
+    check("quote join short",
+          bot._quote_main_caption("Q", "M") == "Q\n--\nM")
+    check("quote join without quote",
+          bot._quote_main_caption("", "M") == "M")
+    check("quote join without main",
+          bot._quote_main_caption("Q", "") == "Q")
     check("quote caption @handle",
           bot._quote_caption({"author": {"screen_name": "ali",
                                            "name": "Ali"}}) == "نقل قول از @ali")
