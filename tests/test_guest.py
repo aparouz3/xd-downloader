@@ -2070,6 +2070,22 @@ def test_oversize_download_ladder():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_qualities_are_telegram_playable():
+    """Telegram can't decode AV1/VP9-Opus from yt-dlp's default "bestvideo".
+    Every quality selector must prefer H.264 + AAC (avc1/mp4a)."""
+    for label, fmt in bot.QUALITIES.items():
+        first = fmt.split("/")[0]
+        check(f"{label}: prefers H.264 video (avc1)", "[vcodec^=avc1]" in first)
+        check(f"{label}: prefers AAC audio (mp4a)", "[acodec^=mp4a]" in first)
+    check("Best: first choice has no height cap",
+          "height" not in bot.QUALITIES["Best"].split("/")[0])
+    check("720p: first choice capped at 720",
+          "height<=720" in bot.QUALITIES["720p"].split("/")[0])
+    for fmt, q in bot.GUEST_STREAM_STEPS:
+        check(f"guest step {q}: first choice prefers avc1",
+              "[vcodec^=avc1]" in fmt.split("/")[0])
+
+
 def test_render_quote_card_real():
     """Real Pillow render: RTL Persian quote card becomes a PNG."""
     out = os.path.join(tempfile.gettempdir(), "xd_qcard_real.png")
@@ -2115,7 +2131,8 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_start_redeem, test_start_gate_for_strangers,
            test_quote_state, test_quote_helpers,
            test_guest_mosaic_includes_quote, test_guest_video_quote_note,
-           test_quote_photo_keys, test_render_quote_card_real]:
+           test_quote_photo_keys, test_qualities_are_telegram_playable,
+           test_render_quote_card_real]:
     print("\n--", fn.__name__)
     fn()
 

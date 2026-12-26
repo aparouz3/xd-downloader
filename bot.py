@@ -716,15 +716,26 @@ async def add_share(update, sent, kind: str) -> InlineKeyboardMarkup | None:
                    "payload": _share_payload(sent)}
     return share_kb(key)
 
-# Quality presets: label -> yt-dlp -f selector (height caps keep under 50MB)
+# Quality presets: label -> yt-dlp -f selector (height caps keep under 50MB).
+# IMPORTANT: prefer H.264 + AAC (avc1/mp4a). yt-dlp's default "bestvideo" on
+# YouTube picks AV1 (or VP9+Opus), which Telegram cannot decode — the guest
+# URL fetch then fails with a TelegramError and sends uploaded videos mute.
+def _tg_fmt(height: int | None = None) -> str:
+    h = f"[height<={height}]" if height else ""
+    return (f"bestvideo{h}[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
+            f"bestvideo{h}[vcodec^=avc1]+bestaudio/"
+            f"best{h}[vcodec^=avc1]/"
+            f"bestvideo{h}+bestaudio/best{h}/best")
+
+
 QUALITIES = {
-    "480p":  "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
-    "720p":  "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-    "1080p": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
-    "Best":  "bestvideo+bestaudio/best",
-    "360p":  "bestvideo[height<=360]+bestaudio/best[height<=360]/best",
-    "240p":  "bestvideo[height<=240]+bestaudio/best[height<=240]/best",
-    "144p":  "bestvideo[height<=144]+bestaudio/best[height<=144]/best",
+    "480p":  _tg_fmt(480),
+    "720p":  _tg_fmt(720),
+    "1080p": _tg_fmt(1080),
+    "Best":  _tg_fmt(),
+    "360p":  _tg_fmt(360),
+    "240p":  _tg_fmt(240),
+    "144p":  _tg_fmt(144),
 }
 
 # Best-first quality ladder. When a rendition turns out to be larger than
@@ -3340,12 +3351,15 @@ async def _guest_edit(ctx, inline_message_id: str | None, text: str,
 # chain picks the largest rendition still under Telegram's cap — one yt-dlp
 # extraction per step, so this stays fast.
 GUEST_STREAM_STEPS = [
-    ("best/bestvideo", "Best"),
-    ("b[filesize<=47000000]/b[height<=720]/b[height<=480]/b[height<=360]"
+    ("b[vcodec^=avc1]/b/bestvideo", "Best"),
+    ("b[filesize<=47000000][vcodec^=avc1]/b[height<=720][vcodec^=avc1]"
+     "/b[filesize<=47000000]/b[height<=720]/b[height<=480]/b[height<=360]"
      "/b[height<=240]/b[height<=144]", "720p"),
-    ("b[filesize<=30000000]/b[height<=480]/b[height<=360]/b[height<=240]"
+    ("b[filesize<=30000000][vcodec^=avc1]/b[height<=480][vcodec^=avc1]"
+     "/b[filesize<=30000000]/b[height<=480]/b[height<=360]/b[height<=240]"
      "/b[height<=144]", "480p"),
-    ("b[filesize<=15000000]/b[height<=360]/b[height<=240]/b[height<=144]",
+    ("b[filesize<=15000000][vcodec^=avc1]/b[height<=360][vcodec^=avc1]"
+     "/b[filesize<=15000000]/b[height<=360]/b[height<=240]/b[height<=144]",
      "360p"),
 ]
 
