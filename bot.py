@@ -3478,7 +3478,7 @@ def _guest_fetch(url: str, note: str) -> dict:
             if selfrep:
                 cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
             work = {"kind": "photo", "url": photos[0]["url"],
-                    "source_url": url,
+                    "source_url": url, "direct": True,
                     "caption": _link_safe_truncate(cap)}
             qstate, qquote = _quote_state(
                 ((fetch_x_tweet(tid) or {}).get("tweet") or {}))
@@ -3515,7 +3515,7 @@ def _guest_fetch(url: str, note: str) -> dict:
             if selfrep:
                 cap = "\n\n".join(([cap] + selfrep) if cap else selfrep)
             work = {"kind": "video", "url": variant["url"],
-                    "source_url": url,
+                    "source_url": url, "direct": True,
                     "width": variant.get("width") or 0,
                     "height": variant.get("height") or 0,
                     "duration": variant.get("duration") or 0,
@@ -3549,12 +3549,12 @@ def _guest_fetch(url: str, note: str) -> dict:
                 cap = _quote_main_caption(qcap, main_cap, qauthor)
                 if qphotos:
                     return {"kind": "photo", "url": qphotos[0]["url"],
-                            "source_url": url,
+                            "source_url": url, "direct": True,
                             "caption": _link_safe_truncate(cap),
                             "items": qitems, "quote_shown": True}
                 if qvariant:
                     return {"kind": "video", "url": qvariant["url"],
-                            "source_url": url,
+                            "source_url": url, "direct": True,
                             "width": qvariant.get("width") or 0,
                             "height": qvariant.get("height") or 0,
                             "duration": qvariant.get("duration") or 0,
@@ -3965,12 +3965,29 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                     shutil.copyfileobj(r, fh)
                 path = dest
             except Exception:
+                if X_URL_RE.search(source or ""):
+                    await _guest_edit(
+                        ctx, inline_message_id,
+                        "❌ نتونستم ویدیوی این پست X رو همین‌جا نمایش بدم — "
+                        "روی دکمهٔ «📥 دریافت در پیوی» بزن.",
+                        reply_markup=reply_markup)
+                    return
                 path, err, _post_caption = await asyncio.to_thread(
                     run_ytdlp, source, start_q, False)
                 if err:
                     await _guest_edit(ctx, inline_message_id, f"❌ {err}",
                                       reply_markup=reply_markup)
                     return
+        elif X_URL_RE.search(source or ""):
+            # X/Twitter never goes through yt-dlp (datacenter IP → 403 /
+            # "No video could be found"): its CDN URL is fetched directly
+            # above, so reaching here means that URL was missing/broken.
+            await _guest_edit(
+                ctx, inline_message_id,
+                "❌ نتونستم ویدیوی این پست X رو همین‌جا نمایش بدم — "
+                "روی دکمهٔ «📥 دریافت در پیوی» بزن.",
+                reply_markup=reply_markup)
+            return
         else:
             path, err, _post_caption = await asyncio.to_thread(
                 run_ytdlp, source, start_q, False)

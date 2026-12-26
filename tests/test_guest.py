@@ -1053,6 +1053,52 @@ def test_media_posts():
           any(c[0] == "dl" for c in calls))
 
 
+def test_guest_x_work_direct():
+    """X guest work must carry direct=True so the disk fallback fetches the
+    twimg CDN URL itself and never feeds an x.com URL to yt-dlp (403 /
+    'No video could be found in this tweet' on a datacenter IP)."""
+    orig = (bot.x_media_items, bot.x_thread_media_items, bot.x_tweet_caption,
+            bot.x_self_reply_continuation, bot.fetch_x_tweet)
+    try:
+        bot.x_thread_media_items = lambda tid: []
+        bot.x_tweet_caption = lambda tid: "cap"
+        bot.x_self_reply_continuation = lambda tid: []
+        bot.x_media_items = lambda tid: [
+            {"type": "photo", "url": "https://pbs/p1.jpg"}]
+        bot.fetch_x_tweet = lambda tid: {"tweet": {"text": "cap", "media": {}}}
+        wp = bot._guest_fetch("https://x.com/u/status/123", "")
+        check("X photo guest work is direct", wp.get("direct") is True)
+
+        bot.x_media_items = lambda tid: []
+        bot.fetch_x_tweet = lambda tid: {"tweet": {"text": "main", "media": {
+            "all": [{"type": "video",
+                     "formats": [{"url": "https://video/v-480.mp4",
+                                  "container": "mp4", "bitrate": 500000,
+                                  "height": 480}]}]}}}
+        wv = bot._guest_fetch("https://x.com/u/status/123", "")
+        check("X video guest work is direct",
+              wv.get("kind") == "video" and wv.get("direct") is True)
+
+        bot.x_media_items = lambda tid: []
+        bot.fetch_x_tweet = lambda tid: {"tweet": {
+            "text": "main", "media": {},
+            "quote": {"type": "status", "id": "999", "text": "q",
+                      "author": {"screen_name": "qq"},
+                      "media": {"all": [{"type": "photo",
+                                         "url": "https://pbs/q.jpg"}]}}}}
+        wq = bot._guest_fetch("https://x.com/u/status/123", "")
+        check("X quote photo guest work is direct",
+              wq.get("kind") == "photo" and wq.get("direct") is True)
+    finally:
+        (bot.x_media_items, bot.x_thread_media_items, bot.x_tweet_caption,
+         bot.x_self_reply_continuation, bot.fetch_x_tweet) = orig
+    src = open(bot.__file__, encoding="utf-8").read()
+    disk = src.split("async def _guest_disk_deliver", 1)[1].split(
+        "async def _guest_deliver", 1)[0]
+    check("guest disk deliver guards X URLs from yt-dlp",
+          disk.count("X_URL_RE.search(source") == 2)
+
+
 def test_x_links_never_hit_ytdlp():
     """X URLs (even with /mp3) must go through do_x_photos, never yt-dlp,
     which fails on X with 403 / 'no video' on datacenter IPs."""
@@ -2062,7 +2108,7 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
            test_guest_carousel_album, test_x_video_duration_integer,
-           test_x_slides_and_usage_limits, test_x_links_never_hit_ytdlp,
+           test_x_slides_and_usage_limits, test_x_links_never_hit_ytdlp, test_guest_x_work_direct,
            test_auto_quality_fallback, test_oversize_download_ladder,
            test_multi_user, test_panel, test_media_posts,
            test_stats_command_handling, test_app_wiring,
