@@ -4594,7 +4594,8 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
         action = (ChatAction.UPLOAD_VIDEO if videos else ChatAction.UPLOAD_PHOTO)
         await ctx.bot.send_chat_action(chat_id, action)
 
-        group_msgs = await _send_media_album(ctx, chat_id, downloaded, album_caption)
+        group_msgs = await _send_media_album(ctx, chat_id, downloaded,
+                                               album_caption, caption_above=True)
         if group_msgs and mode_of(chat_id) == "pro":
             try:
                 await group_msgs[-1].edit_reply_markup(
@@ -4627,11 +4628,15 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
         note_run_end(uid)
 
 
-async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None):
+async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None,
+                              caption_above: bool = False):
     """Send downloaded {"path","type"} items as one album (≤10/group) or one media.
 
     If Telegram refuses a group (one bad rendition is enough), the chunk is
-    re-sent item by item so a single broken slide can't swallow the rest."""
+    re-sent item by item so a single broken slide can't swallow the rest.
+    caption_above=True draws the caption above the first photo (X posts, where
+    the caption carries a quote box); Instagram/YouTube posts keep the default
+    position below the media."""
     sent_all = []
     for start in range(0, len(items), TG_ALBUM_LIMIT):
         chunk = items[start:start + TG_ALBUM_LIMIT]
@@ -4640,7 +4645,10 @@ async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None
             cap = caption if start == 0 else None
             with open(it["path"], "rb") as fh:
                 if it["type"] == "photo":
-                    msg = await ctx.bot.send_photo(chat_id, photo=fh, caption=cap)
+                    kw = ({"show_caption_above_media": True}
+                          if (caption_above and cap) else {})
+                    msg = await ctx.bot.send_photo(chat_id, photo=fh,
+                                                   caption=cap, **kw)
                 else:
                     msg = await ctx.bot.send_video(
                         chat_id, video=fh, caption=cap, supports_streaming=True)
@@ -4656,7 +4664,7 @@ async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None
                 if it["type"] == "photo":
                     media.append(InputMediaPhoto(
                         media=fh, caption=cap,
-                        show_caption_above_media=True))
+                        show_caption_above_media=(caption_above or None)))
                 else:
                     media.append(InputMediaVideo(
                         media=fh, caption=cap, supports_streaming=True))
@@ -4675,8 +4683,10 @@ async def _send_media_album(ctx, chat_id, items: list[dict], caption: str | None
             try:
                 with open(it["path"], "rb") as fh:
                     if it["type"] == "photo":
+                        kw = ({"show_caption_above_media": True}
+                              if (caption_above and cap) else {})
                         msg = await ctx.bot.send_photo(
-                            chat_id, photo=fh, caption=cap)
+                            chat_id, photo=fh, caption=cap, **kw)
                     else:
                         msg = await ctx.bot.send_video(
                             chat_id, video=fh, caption=cap,

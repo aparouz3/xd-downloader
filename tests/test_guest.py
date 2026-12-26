@@ -2070,6 +2070,37 @@ def test_oversize_download_ladder():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_album_caption_position():
+    """X albums draw the caption above the photo (quote box); Instagram /
+    YouTube albums keep Telegram's default below-media position."""
+    class PosBot:
+        def __init__(self):
+            self.media = []
+        async def send_media_group(self, chat_id, media):
+            self.media = list(media)
+            return [SimpleNamespace(message_id=i) for i in range(len(media))]
+    tmp = tempfile.mkdtemp(prefix="xd_albpos_")
+    try:
+        paths = []
+        for i in range(2):
+            p = os.path.join(tmp, "%d.jpg" % i)
+            with open(p, "wb") as fh:
+                fh.write(b"\xff\xd8\xff\xd9")
+            paths.append(p)
+        items = [{"path": p, "type": "photo"} for p in paths]
+        b1 = PosBot()
+        run(bot._send_media_album(SimpleNamespace(bot=b1), 1, items, "cap",
+                                  caption_above=True))
+        check("X album: caption above the photo",
+              getattr(b1.media[0], "show_caption_above_media", None) is True)
+        b2 = PosBot()
+        run(bot._send_media_album(SimpleNamespace(bot=b2), 1, items, "cap"))
+        check("IG/YT album: caption stays below the photo",
+              not getattr(b2.media[0], "show_caption_above_media", None))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_qualities_are_telegram_playable():
     """Telegram can't decode AV1/VP9-Opus from yt-dlp's default "bestvideo".
     Every quality selector must prefer H.264 + AAC (avc1/mp4a)."""
@@ -2131,7 +2162,8 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
            test_start_redeem, test_start_gate_for_strangers,
            test_quote_state, test_quote_helpers,
            test_guest_mosaic_includes_quote, test_guest_video_quote_note,
-           test_quote_photo_keys, test_qualities_are_telegram_playable,
+           test_quote_photo_keys, test_album_caption_position,
+           test_qualities_are_telegram_playable,
            test_render_quote_card_real]:
     print("\n--", fn.__name__)
     fn()
