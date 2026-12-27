@@ -98,6 +98,35 @@ for _c in _YTDLP_CANDIDATES:
         YTDLP = _c
         break
 
+_YT_PLAYER_RETRY = ["--extractor-args", "youtube:player_client=android_vr"]
+
+
+def _is_youtube_url(url: str) -> bool:
+    return "youtube.com" in url or "youtu.be" in url
+
+
+def _ytdlp_run(cmd: list[str], timeout: int = 180):
+    """Run yt-dlp once; for YouTube retry once with the android_vr client.
+
+    YouTube regularly bot-blocks the default web client from datacenter IPs
+    while android_vr keeps working — a transient refusal must not become a
+    user-visible failure.
+    """
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise
+    url = cmd[-1]
+    if (r.returncode != 0 and _is_youtube_url(url)
+            and "--extractor-args" not in cmd):
+        cmd2 = cmd[:-1] + _YT_PLAYER_RETRY + [url]
+        log.info("yt-dlp failed (%s) — retrying with android_vr client",
+                 redact_text((r.stderr or "").strip().splitlines()[-1]
+                             if r.stderr else "no stderr"))
+        r = subprocess.run(cmd2, capture_output=True, text=True, timeout=timeout)
+    return r
+
+
 # ffmpeg is used to mux separate DASH audio tracks (Instagram carousel videos).
 _FFMPEG_CANDIDATES = [
     shutil.which("ffmpeg"),
@@ -888,7 +917,7 @@ def run_ytdlp_detail(url: str, quality: str, audio_only: bool
 
     with DOWNLOAD_LOCK:
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            r = _ytdlp_run(cmd, timeout=600)
         except subprocess.TimeoutExpired as exc:
             raise XDError("ytdlp-download",
                           "دانلود بیش از حد طول کشید (timeout)", str(exc) or "")
@@ -927,7 +956,7 @@ def fetch_post_meta(url: str) -> tuple[str, str]:
     if os.path.isfile(cookies_file):
         cmd = cmd[:2] + ["--cookies", cookies_file] + cmd[2:]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        r = _ytdlp_run(cmd, timeout=90)
         if r.returncode != 0:
             return "", ""
         info = json.loads(r.stdout.strip().splitlines()[-1])
@@ -3415,10 +3444,13 @@ def _yt_stream_url(url: str, fmt: str) -> tuple[str | None, str | None]:
         cmd += ["--cookies", cookies_file]
     cmd.append(url)
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        out = _ytdlp_run(cmd, timeout=180)
     except subprocess.TimeoutExpired:
         return None, "timeout"
     if out.returncode != 0 or not out.stdout.strip():
+        tail = (out.stderr or "").strip().splitlines()[-1:] or [""]
+        log.warning("yt-dlp stream probe failed for %s (fmt=%s): %s",
+                    url, fmt, redact_text(tail[0][:300]))
         return None, "process"
     link = out.stdout.strip().splitlines()[-1].strip()
     if not link.startswith(("http://", "https://")):

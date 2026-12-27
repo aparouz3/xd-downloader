@@ -171,6 +171,32 @@ def test_rapid_mentions_not_dropped():
           bot.GUEST_LAST.get(OWNER, 0) - 1700000000.0 >= 0)
 
 
+def test_ytdlp_android_vr_retry():
+    """YouTube bot-block on default client: retry once with android_vr; non-YT not retried."""
+    calls = []
+
+    def fake_run(cmd, capture_output=True, text=True, timeout=None):
+        calls.append(list(cmd))
+        fail = len(calls) == 1
+        return SimpleNamespace(returncode=1 if fail else 0,
+                               stdout="" if fail else "https://x/v.mp4",
+                               stderr="ERROR: Sign in to confirm you're not a bot" if fail else "")
+
+    orig = bot.subprocess.run
+    bot.subprocess.run = fake_run
+    try:
+        r = bot._ytdlp_run(["yt-dlp", "-g", "https://youtube.com/shorts/abc"])
+        check("youtube fail retried", len(calls) == 2 and r.returncode == 0)
+        check("retry uses android_vr client",
+              "--extractor-args" in calls[1] and "youtube:player_client=android_vr" in calls[1])
+        check("url stays last arg", calls[1][-1] == "https://youtube.com/shorts/abc")
+        calls.clear()
+        bot._ytdlp_run(["yt-dlp", "-g", "https://example.com/v"])
+        check("non-youtube not retried", len(calls) == 1)
+    finally:
+        bot.subprocess.run = orig
+
+
 def test_no_url_and_reply():
     bot.GUEST_DELIVER = False
     bot.GUEST_LAST.clear()
@@ -2186,7 +2212,7 @@ def test_quote_photo_keys():
 
 
 for fn in [test_parse_and_filter, test_deep_link_flow, test_rapid_mentions_not_dropped,
-           test_no_url_and_reply,
+           test_ytdlp_android_vr_retry, test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
            test_guest_carousel_album, test_x_video_duration_integer,
