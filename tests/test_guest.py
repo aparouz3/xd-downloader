@@ -1929,7 +1929,7 @@ def test_auto_quality_fallback():
         tried.append(fmt)
         link = "https://cdn.example/s%d.mp4" % len(tried)
         links[link] = fmt
-        return link, None
+        return link, None, ""
 
     sizes = {}
 
@@ -1978,14 +1978,17 @@ def test_auto_quality_fallback():
         check("unknown size: only one resolution run", len(tried) == 1)
 
         # --- D) yt-dlp failing outright still reports the right message
-        bot._yt_stream_url = lambda u, f: (None, "timeout")
+        bot._yt_stream_url = lambda u, f: (None, "timeout", "")
         link, size, err, qual = bot._resolve_stream_url("https://example.com/x")
         check("timeout keeps the timeout message",
               link is None and err == bot._STREAM_ERRS["timeout"])
-        bot._yt_stream_url = lambda u, f: (None, "process")
+        bot._yt_stream_url = lambda u, f: (None, "process",
+                                           "ERROR: Sign in <you're not a bot>")
         link, size, err, qual = bot._resolve_stream_url("https://example.com/x")
         check("unresolvable link reports the parse error",
-              link is None and err == bot._STREAM_ERRS["process"])
+              link is None and err.startswith(bot._STREAM_ERRS["process"]))
+        check("parse error includes escaped yt-dlp detail",
+              "<pre>" in err and "Sign in" in err and "<you" not in err)
 
         # --- D2) an HLS manifest (no measurable size) is only a last resort:
         #         a real mp4 with a known size wins over it
@@ -1996,10 +1999,10 @@ def test_auto_quality_fallback():
         def half_manifest(url, fmt):
             tried.append(fmt)
             if fmt == steps[0]:
-                return "https://cdn.example/master.m3u8", None
+                return "https://cdn.example/master.m3u8", None, ""
             link = "https://cdn.example/%d.mp4" % len(tried)
             links[link] = fmt
-            return link, None
+            return link, None, ""
 
         bot._yt_stream_url = half_manifest
         bot._url_content_length = lambda u: sizes.get(links.get(u))
@@ -2014,7 +2017,7 @@ def test_auto_quality_fallback():
 
         def only_manifest(url, fmt):
             tried.append(fmt)
-            return "https://cdn.example/master.m3u8", None
+            return "https://cdn.example/master.m3u8", None, ""
 
         bot._yt_stream_url = only_manifest
         link, size, err, qual = bot._resolve_stream_url(
@@ -2031,7 +2034,7 @@ def test_auto_quality_fallback():
         def locked_manifest(url, fmt):
             tried.append(fmt)
             return ("https://manifest.googlevideo.com/api/manifest/"
-                    "hls_playlist/x.m3u8", None)
+                    "hls_playlist/x.m3u8", None, "")
 
         bot._yt_stream_url = locked_manifest
         link, size, err, qual = bot._resolve_stream_url(

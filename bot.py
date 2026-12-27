@@ -3390,6 +3390,12 @@ def _spawn(coro) -> None:
     task.add_done_callback(_GUEST_TASKS.discard)
 
 
+def _err_pre(detail: str, limit: int = 300) -> str:
+    """HTML-safe <pre> block with the redacted error detail, or ''."""
+    d = redact_text((detail or "").strip().replace("\n", " "))[:limit]
+    return ("\n<pre>" + html.escape(d, quote=False) + "</pre>") if d else ""
+
+
 async def _guest_edit(ctx, inline_message_id: str | None, text: str,
                       reply_markup=None) -> None:
     """Best-effort edit of the guest reply — an inline message we can still
@@ -3431,10 +3437,12 @@ _STREAM_ERRS = {
 }
 
 
-def _yt_stream_url(url: str, fmt: str) -> tuple[str | None, str | None]:
-    """`yt-dlp -g -f FMT` -> (direct URL, error-kind).
+def _yt_stream_url(url: str, fmt: str) -> tuple[str | None, str | None, str]:
+    """`yt-dlp -g -f FMT` -> (direct URL, error-kind, error detail).
 
-    error-kind is one of _STREAM_ERRS and only set when nothing resolved.
+    error-kind is one of _STREAM_ERRS and only set when nothing resolved;
+    detail is the redacted last stderr line so the user-facing error says
+    WHY it failed.
     """
     cmd = [YTDLP, "--no-playlist", "--no-warnings",
            "--socket-timeout", "30", "-g", "-f", fmt]
@@ -3446,16 +3454,17 @@ def _yt_stream_url(url: str, fmt: str) -> tuple[str | None, str | None]:
     try:
         out = _ytdlp_run(cmd, timeout=180)
     except subprocess.TimeoutExpired:
-        return None, "timeout"
+        return None, "timeout", f"yt-dlp timeout after 180s (fmt={fmt})"
     if out.returncode != 0 or not out.stdout.strip():
         tail = (out.stderr or "").strip().splitlines()[-1:] or [""]
+        detail = redact_text(tail[0][:300])
         log.warning("yt-dlp stream probe failed for %s (fmt=%s): %s",
-                    url, fmt, redact_text(tail[0][:300]))
-        return None, "process"
+                    url, fmt, detail)
+        return None, "process", detail or f"yt-dlp exit {out.returncode}"
     link = out.stdout.strip().splitlines()[-1].strip()
     if not link.startswith(("http://", "https://")):
-        return None, "scheme"
-    return link, None
+        return None, "scheme", f"not an http URL: {redact_text(link[:120])}"
+    return link, None, ""
 
 
 def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None, str | None]:
@@ -3473,10 +3482,12 @@ def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None, str | No
     small, small_size, small_q = None, 0, None
     manifest = None
     err = None
+    err_detail = ""
     for fmt, quality in GUEST_STREAM_STEPS:
-        link, kind = _yt_stream_url(url, fmt)
+        link, kind, detail = _yt_stream_url(url, fmt)
         if not link:
             err = err or kind
+            err_detail = detail or err_detail
             if manifest:
                 break          # a fallback is already in hand — stop probing
             continue
@@ -3506,8 +3517,10 @@ def _resolve_stream_url(url: str) -> tuple[str | None, int, str | None, str | No
         log.info("no rendition under the cap — passing the smallest (%dMB) "
                  "to the download ladder", small_size // (1024 * 1024))
         return small, small_size, None, small_q
-    return None, 0, _STREAM_ERRS.get(err or "process",
-                                     _STREAM_ERRS["process"]), None
+    msg = _STREAM_ERRS.get(err or "process", _STREAM_ERRS["process"])
+    if err_detail:
+        msg += "\n<pre>" + html.escape(err_detail, quote=False) + "</pre>"
+    return None, 0, msg, None
 
 
 def _url_content_length(url: str) -> int | None:
@@ -4142,12 +4155,14 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
     except TelegramError as exc:
         log.info("guest public delivery failed: %s", exc)
         await _guest_edit(ctx, inline_message_id,
-            "❌ نمایش مستقیم اینجا نشد — روی دکمهٔ «دریافت در پیوی» بزن تا دانلود بشه.",
+            "❌ نمایش مستقیم اینجا نشد — روی دکمهٔ «دریافت در پیوی» بزن تا دانلود بشه."
+            + _err_pre(str(exc)),
             reply_markup=reply_markup)
-    except Exception:
+    except Exception as exc:
         log.exception("guest disk delivery failed for %s", source)
         await _guest_edit(ctx, inline_message_id,
-            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی.",
+            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی."
+            + _err_pre(str(exc)),
             reply_markup=reply_markup)
     finally:
         if path and os.path.isfile(path):
@@ -4213,11 +4228,12 @@ async def _guest_deliver(ctx, url: str, note: str,
                      "showing slide 1 with quote note", len(items))
         await _guest_upgrade(ctx, inline_message_id, work,
                              reply_markup=reply_markup)
-    except Exception:
+    except Exception as exc:
         log.exception("guest delivery failed for %s", url)
         await _guest_edit(
             ctx, inline_message_id,
-            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی.",
+            "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی."
+            + _err_pre(str(exc)),
             reply_markup=reply_markup)
     finally:
         GUEST_INFLIGHT.discard(key)
