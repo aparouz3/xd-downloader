@@ -1436,9 +1436,17 @@ def test_x_slides_and_usage_limits():
               bot.get_limit(bot.ALLOWED_USER_ID) is None)
 
         check("usage detail renders", "مصرف" in bot.usage_detail_text(uid))
+        summary = bot.usage_summary_text()
         check("usage summary renders",
-              "آمار مصرف" in bot.usage_summary_text())
-        check("disk report renders", "وضعیت دیسک" in bot.disk_report_text())
+              "آمار مصرف" in summary)
+        check("usage summary includes disk status",
+              "💾 دیسک:" in summary and "آزاد از" in summary)
+        disk = bot.disk_report_text()
+        check("disk report renders", "وضعیت دیسک" in disk)
+        check("disk report shows free space, not used as free",
+              "آزاد از" in disk and "استفاده‌شده" in disk)
+        check("disk brief line has downloads size",
+              "downloads:" in bot._disk_brief_line())
     finally:
         bot.USAGE, bot.LIMITS = orig_usage, orig_limits
         bot.USAGE_FILE, bot.LIMITS_FILE = orig_ufile, orig_lfile

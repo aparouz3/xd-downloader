@@ -574,7 +574,8 @@ def usage_summary_text() -> str:
         lines.append(f"     امروز {n24} / {fmt_bytes(b24)} — "
                      f"کل {total.get('n', 0)} / {fmt_bytes(total.get('bytes', 0))} — "
                      f"{PRESET_LABELS.get(lim, lim)}")
-    lines += ["", "جزئیات: /stats <شناسه> · دیسک: /stats disk"]
+    lines += ["", _disk_brief_line(),
+              "جزئیات: /stats <شناسه> · دیسک: /stats disk"]
     return "\n".join(lines)
 
 
@@ -610,12 +611,43 @@ def _setup_log_lines(n: int = 60) -> list[str]:
         return []
 
 
+def _downloads_size() -> tuple[int, int]:
+    """(bytes, file count) of everything under DOWNLOAD_DIR; (0, 0) on error."""
+    size = nfiles = 0
+    try:
+        for root, _dirs, files in os.walk(DOWNLOAD_DIR):
+            for f in files:
+                try:
+                    size += os.path.getsize(os.path.join(root, f))
+                    nfiles += 1
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return size, nfiles
+
+
+def _disk_brief_line() -> str:
+    """One-line disk status for the stats report (never raises)."""
+    try:
+        usage = shutil.disk_usage(DOWNLOAD_DIR)
+        pct = (usage.free * 100 // usage.total) if usage.total else 0
+        size, nfiles = _downloads_size()
+        return (f"💾 دیسک: {fmt_bytes(usage.free)} آزاد از "
+                f"{fmt_bytes(usage.total)} ({pct}٪ آزاد) · "
+                f"downloads: {nfiles} فایل {fmt_bytes(size)}")
+    except Exception:
+        return "💾 دیسک: نامشخص"
+
+
 def disk_report_text() -> str:
     lines = ["💾 وضعیت دیسک", ""]
     try:
         usage = shutil.disk_usage(DOWNLOAD_DIR)
-        lines.append(f"دیسک: {fmt_bytes(usage.used)} آزاد از "
-                     f"{fmt_bytes(usage.total)}")
+        pct = (usage.free * 100 // usage.total) if usage.total else 0
+        lines.append(f"دیسک: {fmt_bytes(usage.free)} آزاد از "
+                     f"{fmt_bytes(usage.total)} ({pct}٪ آزاد) · "
+                     f"{fmt_bytes(usage.used)} استفاده‌شده")
     except Exception as e:
         lines.append(f"دیسک: نامشخص ({e})")
     size = 0
