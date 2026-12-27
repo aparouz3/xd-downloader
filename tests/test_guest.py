@@ -2262,6 +2262,63 @@ def test_retry_button():
               any("مال شما نیست" in a for a in captured.get("answers", [])))
         check("job kept for owner",
               k2.split(":", 1)[1] in bot.RETRY_JOBS)
+        # Guest error markup: Try again sits beside the deep-link button.
+        base_kb = bot.InlineKeyboardMarkup([[
+            bot.InlineKeyboardButton("📥 دریافت در پیوی",
+                                     url="https://t.me/xdbot?start=g_1")]])
+        gkb = bot._guest_err_kb(base_kb, OWNER, "https://e.com/g", "gnote")
+        row = gkb.inline_keyboard[0]
+        check("guest row has deeplink + retry", len(row) == 2
+              and getattr(row[0], "url", None) == "https://t.me/xdbot?start=g_1"
+              and row[1].callback_data.startswith("rt:"))
+        check("guest retry label", "Try again" in row[1].text)
+        gkb2 = bot._guest_err_kb(gkb, OWNER, "https://e.com/g", "gnote")
+        check("guest retry not stacked", len(gkb2.inline_keyboard[0]) == 2)
+        gkey = gkb2.inline_keyboard[0][1].callback_data.split(":", 1)[1]
+        gspec = bot.RETRY_JOBS[gkey]["spec"]
+        check("guest job stores url/note/link",
+              gspec["kind"] == "guest" and gspec["url"] == "https://e.com/g"
+              and gspec["note"] == "gnote"
+              and gspec["link"] == "https://t.me/xdbot?start=g_1")
+
+        rerun = {}
+
+        async def fake_guest_deliver(ctx, url, note, imid, markup, uid):
+            rerun.update(url=url, note=note, imid=imid, uid=uid,
+                         markup=markup)
+
+        spawned = []
+        orig_gd, orig_spawn = bot._guest_deliver, bot._spawn
+        bot._guest_deliver = fake_guest_deliver
+        bot._spawn = lambda coro: spawned.append(coro)
+        try:
+            class GuestCB:
+                data = "rt:" + gkey
+                from_user = SimpleNamespace(id=OWNER)
+                inline_message_id = "IMG123"
+                message = None
+
+                async def answer(self, text="", **kw):
+                    captured.setdefault("ganswers", []).append(text)
+
+            gupdate = SimpleNamespace(callback_query=GuestCB(),
+                                      effective_user=SimpleNamespace(id=OWNER),
+                                      effective_chat=None)
+            run(bot.on_retry(gupdate, None))
+            for c in spawned:
+                run(c)
+            check("guest retry re-runs deliver",
+                  rerun.get("url") == "https://e.com/g"
+                  and rerun.get("imid") == "IMG123"
+                  and rerun.get("uid") == OWNER
+                  and rerun.get("note") == "gnote")
+            check("guest retry restores deeplink only",
+                  rerun.get("markup") is not None
+                  and len(rerun["markup"].inline_keyboard[0]) == 1
+                  and rerun["markup"].inline_keyboard[0][0].url
+                  == "https://t.me/xdbot?start=g_1")
+        finally:
+            bot._guest_deliver, bot._spawn = orig_gd, orig_spawn
     finally:
         bot.is_allowed, bot.do_download = orig_allowed, orig_dl
         bot.RETRY_JOBS.clear()

@@ -4065,13 +4065,18 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                         ctx, inline_message_id,
                         "❌ نتونستم ویدیوی این پست X رو همین‌جا نمایش بدم — "
                         "روی دکمهٔ «📥 دریافت در پیوی» بزن.",
-                        reply_markup=reply_markup)
+                        reply_markup=_guest_err_kb(
+                            reply_markup, work.get("_uid"),
+                            work.get("_url") or source, work.get("_note", "")))
                     return
                 path, err, _post_caption = await asyncio.to_thread(
                     run_ytdlp, source, start_q, False)
                 if err:
-                    await _guest_edit(ctx, inline_message_id, f"❌ {err}",
-                                      reply_markup=reply_markup)
+                    await _guest_edit(
+                        ctx, inline_message_id, f"❌ {err}",
+                        reply_markup=_guest_err_kb(
+                            reply_markup, work.get("_uid"),
+                            work.get("_url") or source, work.get("_note", "")))
                     return
         elif X_URL_RE.search(source or ""):
             # X/Twitter never goes through yt-dlp (datacenter IP → 403 /
@@ -4081,14 +4086,19 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                 ctx, inline_message_id,
                 "❌ نتونستم ویدیوی این پست X رو همین‌جا نمایش بدم — "
                 "روی دکمهٔ «📥 دریافت در پیوی» بزن.",
-                reply_markup=reply_markup)
+                reply_markup=_guest_err_kb(
+                    reply_markup, work.get("_uid"),
+                    work.get("_url") or source, work.get("_note", "")))
             return
         else:
             path, err, _post_caption = await asyncio.to_thread(
                 run_ytdlp, source, start_q, False)
             if err:
-                await _guest_edit(ctx, inline_message_id, f"❌ {err}",
-                                  reply_markup=reply_markup)
+                await _guest_edit(
+                    ctx, inline_message_id, f"❌ {err}",
+                    reply_markup=_guest_err_kb(
+                        reply_markup, work.get("_uid"),
+                        work.get("_url") or source, work.get("_note", "")))
                 return
 
         size = os.path.getsize(path)
@@ -4112,14 +4122,19 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
             path, err, _post_caption = await asyncio.to_thread(
                 run_ytdlp, source, low, False)
             if err or not path:
-                await _guest_edit(ctx, inline_message_id, f"❌ {err}",
-                                  reply_markup=reply_markup)
+                await _guest_edit(
+                    ctx, inline_message_id, f"❌ {err}",
+                    reply_markup=_guest_err_kb(
+                        reply_markup, work.get("_uid"),
+                        work.get("_url") or source, work.get("_note", "")))
                 return
             size = os.path.getsize(path)
         if size > TG_FILE_LIMIT:
             await _guest_edit(ctx, inline_message_id,
                 f"❌ فایل {size // (1024*1024)}MB است — بزرگ‌تر از سقف ۵۰MB تلگرام.",
-                reply_markup=reply_markup)
+                reply_markup=_guest_err_kb(
+                    reply_markup, work.get("_uid"),
+                    work.get("_url") or source, work.get("_note", "")))
             return
 
         # Publish under the public web root so Telegram can fetch a URL that
@@ -4128,7 +4143,9 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
         if not pub_url:
             await _guest_edit(ctx, inline_message_id,
                 "❌ نتونستم فایل رو برای نمایش آماده کنم — روی دکمهٔ «دریافت در پیوی» بزن.",
-                reply_markup=reply_markup)
+                reply_markup=_guest_err_kb(
+                    reply_markup, work.get("_uid"),
+                    work.get("_url") or source, work.get("_note", "")))
             return
 
         cap = _caption_html(cap)
@@ -4161,13 +4178,17 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
         await _guest_edit(ctx, inline_message_id,
             "❌ نمایش مستقیم اینجا نشد — روی دکمهٔ «دریافت در پیوی» بزن تا دانلود بشه."
             + _err_pre(str(exc)),
-            reply_markup=reply_markup)
+            reply_markup=_guest_err_kb(
+                reply_markup, work.get("_uid"),
+                work.get("_url") or source, work.get("_note", "")))
     except Exception as exc:
         log.exception("guest disk delivery failed for %s", source)
         await _guest_edit(ctx, inline_message_id,
             "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی."
             + _err_pre(str(exc)),
-            reply_markup=reply_markup)
+            reply_markup=_guest_err_kb(
+                reply_markup, work.get("_uid"),
+                work.get("_url") or source, work.get("_note", "")))
     finally:
         if path and os.path.isfile(path):
             try:
@@ -4198,9 +4219,14 @@ async def _guest_deliver(ctx, url: str, note: str,
                           "⏳ دارم آماده‌اش می‌کنم…",
                           reply_markup=reply_markup)
         work = await asyncio.to_thread(_guest_fetch, url, note)
+        work.setdefault("_uid", uid)
+        work.setdefault("_note", note or "")
+        work.setdefault("_url", url)
+        work.setdefault("_reply_markup", reply_markup)
         if work.get("error"):
-            await _guest_edit(ctx, inline_message_id, f"❌ {work['error']}",
-                              reply_markup=reply_markup)
+            await _guest_edit(
+                ctx, inline_message_id, f"❌ {work['error']}",
+                reply_markup=_guest_err_kb(reply_markup, uid, url, note or ""))
             return
         if work["kind"] == "text":
             # Text-only post: show the text right in the guest reply.
@@ -4238,7 +4264,7 @@ async def _guest_deliver(ctx, url: str, note: str,
             ctx, inline_message_id,
             "❌ نتونستم آماده‌اش کنم — روی دکمه بزن تا توی پیوی امتحان کنی."
             + _err_pre(str(exc)),
-            reply_markup=reply_markup)
+            reply_markup=_guest_err_kb(reply_markup, uid, url, note or ""))
     finally:
         GUEST_INFLIGHT.discard(key)
         note_run_end(uid)
@@ -5076,8 +5102,8 @@ async def on_mp3(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await do_download(update, ctx, url, quality="audio", user_caption=update.message.text or "")
 
 
-def _retry_kb(uid, **spec) -> InlineKeyboardMarkup:
-    """Inline "Try again" button bound to a failed download job."""
+def _register_retry(uid, **spec) -> str:
+    """Store a retryable job, return its callback key."""
     key = secrets.token_hex(6)
     now = time.time()
     for k in [k for k, v in RETRY_JOBS.items() if now - v["ts"] > RETRY_TTL]:
@@ -5085,9 +5111,46 @@ def _retry_kb(uid, **spec) -> InlineKeyboardMarkup:
     while len(RETRY_JOBS) >= RETRY_MAX:
         RETRY_JOBS.pop(next(iter(RETRY_JOBS)))
     RETRY_JOBS[key] = {"uid": uid, "ts": now, "spec": spec}
+    return key
+
+
+def _retry_kb(uid, **spec) -> InlineKeyboardMarkup:
+    """Inline "Try again" button bound to a failed download job."""
+    key = _register_retry(uid, **spec)
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("🔄 تلاش دوباره (Try again)",
                              callback_data=f"rt:{key}")]])
+
+
+def _guest_err_kb(reply_markup, uid, url, note):
+    """Deep-link row with the Try again button right beside it.
+
+    The deep-link button is reused from the original markup; any previous
+    retry button is dropped so repeated failures never stack buttons.
+    """
+    rows = []
+    link = None
+    for row in (getattr(reply_markup, "inline_keyboard", None) or []):
+        keep = []
+        for b in row:
+            if getattr(b, "url", None) and "t.me/" in (b.url or ""):
+                link = b.url
+                keep.append(b)
+            elif (getattr(b, "callback_data", "") or "").startswith("rt:"):
+                continue
+            else:
+                keep.append(b)
+        if keep:
+            rows.append(keep)
+    key = _register_retry(uid, kind="guest", url=url, note=note or "",
+                          link=link)
+    btn = InlineKeyboardButton("🔄 تلاش دوباره (Try again)",
+                               callback_data=f"rt:{key}")
+    if rows:
+        rows[0].append(btn)
+    else:
+        rows.append([btn])
+    return InlineKeyboardMarkup(rows)
 
 
 class _RetryShim:
@@ -5110,18 +5173,41 @@ async def on_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     key = q.data.split(":", 1)[1] if ":" in (q.data or "") else ""
     user = q.from_user
-    if not is_allowed(update):
-        await q.answer("🔒 دسترسی نداری.", show_alert=True)
-        return
     job = RETRY_JOBS.get(key)
     if not job or time.time() - job["ts"] > RETRY_TTL:
         RETRY_JOBS.pop(key, None)
         await q.answer("⌛️ این دکمه منقضی شده — دوباره لینک بفرست.", show_alert=True)
         return
-    if job.get("uid") not in (None, user.id):
+    spec0 = job.get("spec") or {}
+    guest_job = spec0.get("kind") == "guest"
+    # Guest buttons live on an inline message in someone else's chat: only the
+    # mentioning user (job uid) may press them; private-chat jobs need access.
+    if guest_job:
+        if job.get("uid") not in (None, user.id):
+            await q.answer("🔒 این دکمه مال شما نیست.", show_alert=True)
+            return
+    elif not is_allowed(update):
+        await q.answer("🔒 دسترسی نداری.", show_alert=True)
+        return
+    if not guest_job and job.get("uid") not in (None, user.id):
         await q.answer("🔒 این دکمه مال شما نیست.", show_alert=True)
         return
     RETRY_JOBS.pop(key, None)          # single-use: a new failure makes a new button
+    spec = job["spec"]
+    kind = spec.get("kind")
+    if guest_job:
+        imid = getattr(q, "inline_message_id", None)
+        if not imid:
+            await q.answer("⌛️ این دکمه منقضی شده — دوباره منشن کن.", show_alert=True)
+            return
+        link = spec.get("link")
+        base = (InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📥 دریافت در پیوی", url=link)]])
+            if link else None)
+        await q.answer("🔄 دوباره تلاش می‌کنم...")
+        _spawn(_guest_deliver(ctx, spec["url"], spec.get("note", ""),
+                              imid, base, user.id))
+        return
     chat_id = q.message.chat_id
     if chat_id in ACTIVE:
         await q.answer("⏳ یه دانلود در جریانه — چند لحظه صبر کن.", show_alert=True)
@@ -5131,9 +5217,7 @@ async def on_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.message.edit_reply_markup(reply_markup=None)
     except Exception:
         pass
-    spec = job["spec"]
     shim = _RetryShim(q, ctx)
-    kind = spec.get("kind")
     msg_id = q.message.message_id
     try:
         if kind == "download":
