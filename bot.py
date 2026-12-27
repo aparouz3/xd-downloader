@@ -43,6 +43,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import urllib.request
 import urllib.parse
 
@@ -711,6 +712,9 @@ def disk_report_text() -> str:
 GUEST_ALLOWED_IDS = _parse_id_set(os.environ.get("XD_GUEST_ALLOWED_IDS", ""))
 GUEST_TOKENS: dict[str, dict] = {}   # token -> {url, note, uid, ts}
 GUEST_LAST: dict[int, float] = {}    # user id -> last guest reply timestamp
+RETRY_JOBS: dict[str, dict] = {}     # key -> {uid, ts, spec} for "Try again" buttons
+RETRY_TTL = 3600
+RETRY_MAX = 300
 FILE_CACHE: dict[str, dict] = {}     # url -> {kind, file_id, caption}
 GUEST_INFLIGHT: set[str] = set()     # cache keys currently being delivered
 _GUEST_TASKS: set = set()            # background delivery tasks (keep refs)
@@ -4470,7 +4474,9 @@ async def do_ig_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE, username
         await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_PHOTO)
         path, err = await asyncio.to_thread(download_ig_profile_pic, username)
         if err:
-            await wait_msg.edit_text(f"❌ {err}")
+            await wait_msg.edit_text(
+                f"❌ {err}",
+                reply_markup=_retry_kb(uid, kind="ig_profile", username=username))
             return
         with open(path, "rb") as fh:
             await update.effective_chat.send_photo(
@@ -4486,8 +4492,10 @@ async def do_ig_profile(update: Update, ctx: ContextTypes.DEFAULT_TYPE, username
         log.exception("ig profile failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(explain_error(exc, "ig-post"),
-                                          parse_mode="HTML")
+                await wait_msg.edit_text(
+                    explain_error(exc, "ig-post"), parse_mode="HTML",
+                    reply_markup=_retry_kb(uid, kind="ig_profile",
+                                           username=username))
         except Exception:
             pass
     finally:
@@ -4630,7 +4638,10 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
             await wait_msg.edit_text("🎬 ویدیوی X — ⏳ در حال دانلود...")
             path, err = await asyncio.to_thread(download_x_video, tweet_id)
             if err or not path:
-                await wait_msg.edit_text(f"❌ {err or 'خطای نامشخص'}")
+                await wait_msg.edit_text(
+                    f"❌ {err or 'خطای نامشخص'}",
+                    reply_markup=_retry_kb(uid, kind="x_photos", tweet_id=tweet_id,
+                                           caption=user_caption))
                 return
             size = os.path.getsize(path)
             post_text = sanitize_caption(await asyncio.to_thread(x_tweet_caption, tweet_id))
@@ -4672,7 +4683,10 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
         tmpdir = tempfile.mkdtemp(prefix="xd-x-", dir=DOWNLOAD_DIR)
         downloaded, failed = await asyncio.to_thread(download_x_items, items, tmpdir)
         if not downloaded:
-            await wait_msg.edit_text("❌ دانلود اسلایدها شکست خورد (twimg در دسترس نیست).")
+            await wait_msg.edit_text(
+                "❌ دانلود اسلایدها شکست خورد (twimg در دسترس نیست).",
+                reply_markup=_retry_kb(uid, kind="x_photos", tweet_id=tweet_id,
+                                       caption=user_caption))
             return
         # Album caption: user's own note > post text from fxtwitter.
         post_text = sanitize_caption(await asyncio.to_thread(x_tweet_caption, tweet_id))
@@ -4719,8 +4733,10 @@ async def do_x_photos(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_id: 
         log.exception("x photos failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(explain_error(exc, "x-tweet"),
-                                          parse_mode="HTML")
+                await wait_msg.edit_text(
+                    explain_error(exc, "x-tweet"), parse_mode="HTML",
+                    reply_markup=_retry_kb(uid, kind="x_photos", tweet_id=tweet_id,
+                                           caption=user_caption))
         except Exception:
             pass
     finally:
@@ -4814,7 +4830,9 @@ async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         if not items:
             await wait_msg.edit_text(
                 "❌ عکس/ویدیویی برای این پست پیدا نکردم "
-                "(خصوصی/حذف‌شده یا محدودیت اینستاگرام).")
+                "(خصوصی/حذف‌شده یا محدودیت اینستاگرام).",
+                reply_markup=_retry_kb(uid, kind="ig_post", url=url,
+                                       caption=user_caption))
             return
         # A plain single-video /p/ post keeps the usual quality picker in pro
         # mode; carousels and photo posts go straight to the album path.
@@ -4836,7 +4854,10 @@ async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         tmpdir = tempfile.mkdtemp(prefix="ig_", dir=DOWNLOAD_DIR)
         paths, failed = await asyncio.to_thread(download_media_items, items, tmpdir)
         if not paths:
-            await wait_msg.edit_text("❌ دانلود رسانه‌های پست شکست خورد.")
+            await wait_msg.edit_text(
+                "❌ دانلود رسانه‌های پست شکست خورد.",
+                reply_markup=_retry_kb(uid, kind="ig_post", url=url,
+                                       caption=user_caption))
             return
         own = user_note(user_caption)
         cap = own or post_text
@@ -4863,8 +4884,10 @@ async def do_ig_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         log.exception("ig post failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(explain_error(exc, "ig-post"),
-                                          parse_mode="HTML")
+                await wait_msg.edit_text(
+                    explain_error(exc, "ig-post"), parse_mode="HTML",
+                    reply_markup=_retry_kb(uid, kind="ig_post", url=url,
+                                           caption=user_caption))
         except Exception:
             pass
     finally:
@@ -4896,7 +4919,10 @@ async def do_yt_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: st
         tmpdir = tempfile.mkdtemp(prefix="ytpost_", dir=DOWNLOAD_DIR)
         paths, failed = await asyncio.to_thread(download_media_items, images, tmpdir)
         if not paths:
-            await wait_msg.edit_text("❌ دانلود عکس‌های پست شکست خورد.")
+            await wait_msg.edit_text(
+                "❌ دانلود عکس‌های پست شکست خورد.",
+                reply_markup=_retry_kb(uid, kind="yt_post", post_id=post_id,
+                                       caption=user_caption))
             return
         own = user_note(user_caption)
         cap = own or post_text
@@ -4923,8 +4949,10 @@ async def do_yt_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE, post_id: st
         log.exception("youtube post failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(explain_error(exc, "yt-post"),
-                                          parse_mode="HTML")
+                await wait_msg.edit_text(
+                    explain_error(exc, "yt-post"), parse_mode="HTML",
+                    reply_markup=_retry_kb(uid, kind="yt_post", post_id=post_id,
+                                           caption=user_caption))
         except Exception:
             pass
     finally:
@@ -4955,7 +4983,10 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
         await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO)
         path, err = await asyncio.to_thread(download_x_video, tweet_id, cap_height)
         if err:
-            await wait_msg.edit_text(f"❌ {err}")
+            await wait_msg.edit_text(
+                f"❌ {err}",
+                reply_markup=_retry_kb(uid, kind="x_video", tweet_id=tweet_id,
+                                       quality=quality, caption=user_caption))
             return
         size = os.path.getsize(path)
         # Too big for Telegram: take a lower rendition instead of refusing.
@@ -4971,12 +5002,17 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
                 f"در حال دریافت با کیفیت {h}p ...")
             path, err = await asyncio.to_thread(download_x_video, tweet_id, h)
             if err or not path:
-                await wait_msg.edit_text(f"❌ {err}")
+                await wait_msg.edit_text(
+                    f"❌ {err}",
+                    reply_markup=_retry_kb(uid, kind="x_video", tweet_id=tweet_id,
+                                           quality=f"{h}p", caption=user_caption))
                 return
             size = os.path.getsize(path)
         if size > DOC_LIMIT:
             await wait_msg.edit_text(
-                f"❌ فایل {size // (1024*1024)}MB است — کیفیت پایین‌تر رو انتخاب کن.")
+                f"❌ فایل {size // (1024*1024)}MB است — کیفیت پایین‌تر رو انتخاب کن.",
+                reply_markup=_retry_kb(uid, kind="x_video", tweet_id=tweet_id,
+                                       quality=quality, caption=user_caption))
             os.remove(path); path = None
             return
         post_text = sanitize_caption(await asyncio.to_thread(x_tweet_caption, tweet_id))
@@ -5014,8 +5050,10 @@ async def do_x_video_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE, tweet_
         log.exception("x video pick failed")
         try:
             if wait_msg:
-                await wait_msg.edit_text(explain_error(exc, "x-tweet"),
-                                          parse_mode="HTML")
+                await wait_msg.edit_text(
+                    explain_error(exc, "x-tweet"), parse_mode="HTML",
+                    reply_markup=_retry_kb(uid, kind="x_video", tweet_id=tweet_id,
+                                           quality=quality, caption=user_caption))
         except Exception:
             pass
     finally:
@@ -5036,6 +5074,89 @@ async def on_mp3(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("مثل: /mp3 https://...")
         return
     await do_download(update, ctx, url, quality="audio", user_caption=update.message.text or "")
+
+
+def _retry_kb(uid, **spec) -> InlineKeyboardMarkup:
+    """Inline "Try again" button bound to a failed download job."""
+    key = secrets.token_hex(6)
+    now = time.time()
+    for k in [k for k, v in RETRY_JOBS.items() if now - v["ts"] > RETRY_TTL]:
+        RETRY_JOBS.pop(k, None)
+    while len(RETRY_JOBS) >= RETRY_MAX:
+        RETRY_JOBS.pop(next(iter(RETRY_JOBS)))
+    RETRY_JOBS[key] = {"uid": uid, "ts": now, "spec": spec}
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🔄 تلاش دوباره (Try again)",
+                             callback_data=f"rt:{key}")]])
+
+
+class _RetryShim:
+    """Update-like shim so a do_* handler can be re-run from a callback query."""
+
+    def __init__(self, cb, ctx=None):
+        self.callback_query = cb
+        self.effective_user = cb.from_user
+        self.effective_chat = cb.message.chat
+        self.effective_message = cb.message
+        reply = getattr(cb.message, "reply_text", None)
+        if reply is None and ctx is not None:
+            async def reply(text, **kw):
+                return await ctx.bot.send_message(cb.message.chat_id, text, **kw)
+        self.message = SimpleNamespace(reply_text=reply, text="", caption="")
+
+
+async def on_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """'🔄 Try again' button: re-run the failed job from its start."""
+    q = update.callback_query
+    key = q.data.split(":", 1)[1] if ":" in (q.data or "") else ""
+    user = q.from_user
+    if not is_allowed(update):
+        await q.answer("🔒 دسترسی نداری.", show_alert=True)
+        return
+    job = RETRY_JOBS.get(key)
+    if not job or time.time() - job["ts"] > RETRY_TTL:
+        RETRY_JOBS.pop(key, None)
+        await q.answer("⌛️ این دکمه منقضی شده — دوباره لینک بفرست.", show_alert=True)
+        return
+    if job.get("uid") not in (None, user.id):
+        await q.answer("🔒 این دکمه مال شما نیست.", show_alert=True)
+        return
+    RETRY_JOBS.pop(key, None)          # single-use: a new failure makes a new button
+    chat_id = q.message.chat_id
+    if chat_id in ACTIVE:
+        await q.answer("⏳ یه دانلود در جریانه — چند لحظه صبر کن.", show_alert=True)
+        return
+    await q.answer("🔄 دوباره تلاش می‌کنم...")
+    try:
+        await q.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    spec = job["spec"]
+    shim = _RetryShim(q, ctx)
+    kind = spec.get("kind")
+    msg_id = q.message.message_id
+    try:
+        if kind == "download":
+            await do_download(shim, ctx, spec["url"], spec["quality"],
+                              edit_msg_id=msg_id,
+                              user_caption=spec.get("caption", ""))
+        elif kind == "x_video":
+            await do_x_video_pick(shim, ctx, spec["tweet_id"], spec["quality"],
+                                  edit_msg_id=msg_id,
+                                  user_caption=spec.get("caption", ""))
+        elif kind == "ig_profile":
+            await do_ig_profile(shim, ctx, spec["username"])
+        elif kind == "x_photos":
+            await do_x_photos(shim, ctx, spec["tweet_id"],
+                              user_caption=spec.get("caption", ""))
+        elif kind == "ig_post":
+            await do_ig_post(shim, ctx, spec["url"],
+                             user_caption=spec.get("caption", ""))
+        elif kind == "yt_post":
+            await do_yt_post(shim, ctx, spec["post_id"],
+                             user_caption=spec.get("caption", ""))
+    except Exception:
+        log.exception("retry failed (kind=%s)", kind)
 
 
 async def on_quality_pick(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -5083,7 +5204,10 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         await ctx.bot.send_chat_action(chat_id, ChatAction.UPLOAD_VIDEO)
         path, err, post_caption = await asyncio.to_thread(run_ytdlp, url, quality, audio_only)
         if err:
-            await wait_msg.edit_text(f"❌ {err}", parse_mode="HTML")
+            await wait_msg.edit_text(
+                f"❌ {err}", parse_mode="HTML",
+                reply_markup=_retry_kb(uid, kind="download", url=url,
+                                       quality=quality, caption=user_caption))
             return
 
         size = os.path.getsize(path)
@@ -5107,7 +5231,10 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
                 path, err, post_caption = await asyncio.to_thread(
                     run_ytdlp, url, low, audio_only)
                 if err or not path:
-                    await wait_msg.edit_text(f"❌ {err}")
+                    await wait_msg.edit_text(
+                        f"❌ {err}",
+                        reply_markup=_retry_kb(uid, kind="download", url=url,
+                                               quality=low, caption=user_caption))
                     return
                 size = os.path.getsize(path)
         is_image = not audio_only and _sniff_kind(path) == "photo"
@@ -5123,7 +5250,9 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         if size > DOC_LIMIT:
             await wait_msg.edit_text(
                 f"❌ فایل {size // (1024*1024)}MB است — حتی کم‌کیفیت‌ترین نسخه "
-                "هم از سقف ۵۰MB تلگرام بیشتره.")
+                "هم از سقف ۵۰MB تلگرام بیشتره.",
+                reply_markup=_retry_kb(uid, kind="download", url=url,
+                                       quality=quality, caption=user_caption))
             os.remove(path)
             return
 
@@ -5159,7 +5288,9 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         try:
             await wait_msg.edit_text(
                 explain_error(exc, exc.stage, exc.detail),
-                parse_mode="HTML")
+                parse_mode="HTML",
+                reply_markup=_retry_kb(uid, kind="download", url=url,
+                                       quality=quality, caption=user_caption))
         except Exception:
             pass
     except Exception as exc:  # noqa: BLE001 - upload/telegram failures
@@ -5167,7 +5298,9 @@ async def do_download(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str,
         try:
             await wait_msg.edit_text(
                 explain_error(exc, "telegram-upload"),
-                parse_mode="HTML")
+                parse_mode="HTML",
+                reply_markup=_retry_kb(uid, kind="download", url=url,
+                                       quality=quality, caption=user_caption))
         except Exception:
             pass
     finally:
@@ -5209,6 +5342,7 @@ def main():
     app.add_error_handler(on_error)
     app.add_handler(CallbackQueryHandler(on_panel_cb, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_quality_pick, pattern=r"^q:"))
+    app.add_handler(CallbackQueryHandler(on_retry, pattern=r"^rt:"))
     app.add_handler(CallbackQueryHandler(on_share, pattern=r"^share:"))
     # Reply-keyboard mode buttons (plain text, no URL) — before the link handler.
     app.add_handler(

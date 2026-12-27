@@ -2196,6 +2196,77 @@ def test_render_quote_card_real():
 
 
 
+def test_retry_button():
+    """Failed downloads get a single-use Try again button that re-runs the job."""
+    bot.RETRY_JOBS.clear()
+    kb = bot._retry_kb(OWNER, kind="download", url="https://e.com/v",
+                       quality="720p", caption="note")
+    btn = kb.inline_keyboard[0][0]
+    check("retry label", "Try again" in btn.text)
+    check("retry data prefix", btn.callback_data.startswith("rt:"))
+    key = btn.callback_data.split(":", 1)[1]
+    job = bot.RETRY_JOBS.get(key)
+    check("job stored", job and job["uid"] == OWNER
+          and job["spec"]["url"] == "https://e.com/v")
+
+    captured = {}
+
+    async def fake_do_download(update, ctx, url, quality, edit_msg_id=None,
+                               user_caption=""):
+        captured.update(url=url, quality=quality, edit_msg_id=edit_msg_id,
+                        caption=user_caption)
+
+    class FakeMsg:
+        chat_id = OWNER
+        message_id = 77
+        chat = SimpleNamespace(id=OWNER)
+
+        async def edit_reply_markup(self, **kw):
+            captured["cleared"] = kw
+
+    class FakeCB:
+        data = btn.callback_data
+        from_user = SimpleNamespace(id=OWNER)
+        message = FakeMsg()
+
+        async def answer(self, text="", **kw):
+            captured.setdefault("answers", []).append(text)
+
+    update = SimpleNamespace(callback_query=FakeCB(),
+                             effective_user=SimpleNamespace(id=OWNER),
+                             effective_chat=SimpleNamespace(id=OWNER))
+    orig_allowed, orig_dl = bot.is_allowed, bot.do_download
+    bot.is_allowed = lambda u: True
+    bot.do_download = fake_do_download
+    try:
+        run(bot.on_retry(update, None))
+        check("download re-run with same args",
+              captured.get("url") == "https://e.com/v"
+              and captured.get("quality") == "720p"
+              and captured.get("edit_msg_id") == 77
+              and captured.get("caption") == "note")
+        check("job consumed", key not in bot.RETRY_JOBS)
+        captured.pop("answers", None)
+        run(bot.on_retry(update, None))
+        check("stale button rejected",
+              any("منقضی" in a for a in captured.get("answers", [])))
+        # wrong user gets a refusal, job stays for its owner
+        kb2 = bot._retry_kb(OWNER, kind="download", url="https://e.com/w",
+                            quality="480p", caption="")
+        k2 = kb2.inline_keyboard[0][0].callback_data
+        FakeCB.data = k2
+        FakeCB.from_user = SimpleNamespace(id=OWNER + 999)
+        captured.pop("answers", None)
+        run(bot.on_retry(update, None))
+        check("other user refused",
+              any("مال شما نیست" in a for a in captured.get("answers", [])))
+        check("job kept for owner",
+              k2.split(":", 1)[1] in bot.RETRY_JOBS)
+    finally:
+        bot.is_allowed, bot.do_download = orig_allowed, orig_dl
+        bot.RETRY_JOBS.clear()
+
+
 def test_quote_photo_keys():
     """Quote photo keys: photos extracted, videos ignored, empty tolerated."""
     check("photo keys extracted", bot._quote_photo_keys({
@@ -2227,6 +2298,7 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_rapid_mentions_not_d
            test_quote_state, test_quote_helpers,
            test_guest_mosaic_includes_quote, test_guest_video_quote_note,
            test_quote_photo_keys, test_album_caption_position,
+           test_retry_button,
            test_qualities_are_telegram_playable,
            test_render_quote_card_real]:
     print("\n--", fn.__name__)
