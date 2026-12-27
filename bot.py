@@ -4192,6 +4192,28 @@ async def _guest_deliver(ctx, url: str, note: str,
         note_run_end(uid)
 
 
+GUEST_MAX_WAIT = 12.0  # cap on how long a queued mention waits for its turn
+
+
+async def _guest_wait_turn(user_id: int) -> bool:
+    """Take this user's guest-reply slot, waiting briefly instead of dropping.
+
+    Two quick mentions from the same user must BOTH get an answer (previously
+    the second was silently swallowed by the per-user cooldown).  Returns
+    False only when the queue delay would exceed GUEST_MAX_WAIT (spam guard).
+    """
+    deadline = time.time() + GUEST_MAX_WAIT
+    while True:
+        now = time.time()
+        wait = GUEST_COOLDOWN - (now - GUEST_LAST.get(user_id, 0.0))
+        if wait <= 0:
+            GUEST_LAST[user_id] = now
+            return True
+        if now + wait > deadline:
+            return False
+        await asyncio.sleep(wait + 0.05)
+
+
 async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.guest_message
     if msg is None or not msg.guest_query_id:
@@ -4230,9 +4252,9 @@ async def _handle_guest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 ctx, msg,
                 "🔗 لینک پست/توییت رو همراه منشن بفرست تا همین‌جا نمایشش بدم.")
         return
-    if now - GUEST_LAST.get(user.id, 0.0) < GUEST_COOLDOWN:
+    if not await _guest_wait_turn(user.id):
         return
-    GUEST_LAST[user.id] = now
+    now = time.time()
 
     allowed, why, _retry = rate_status(user.id)
     if not allowed:

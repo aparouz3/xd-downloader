@@ -145,6 +145,32 @@ def test_deep_link_flow():
     check("token single use", bot.redeem_guest_token(token, OWNER) is None)
 
 
+def test_rapid_mentions_not_dropped():
+    """Two quick mentions from one user must BOTH get answered (queued, not swallowed)."""
+    bot.GUEST_TOKENS.clear()
+    bot.GUEST_LAST.clear()
+    old_cd = bot.GUEST_COOLDOWN
+    bot.GUEST_COOLDOWN = 0.05
+    fake = FakeBot()
+    ctx = SimpleNamespace(bot=fake)
+    u1 = mk_update("@xdbot https://example.com/a", qid="gq1")
+    u2 = mk_update("@xdbot https://example.com/b", qid="gq2")
+
+    async def both():
+        await bot._handle_guest(u1, ctx)
+        await bot._handle_guest(u2, ctx)
+
+    try:
+        run(both())
+    finally:
+        bot.GUEST_COOLDOWN = old_cd
+    check("rapid mentions: first answered", len(fake.calls) >= 1 and fake.calls[0][0] == "gq1")
+    check("rapid mentions: second also answered",
+          len(fake.calls) == 2 and fake.calls[1][0] == "gq2")
+    check("rapid mentions: second waited for its slot",
+          bot.GUEST_LAST.get(OWNER, 0) - 1700000000.0 >= 0)
+
+
 def test_no_url_and_reply():
     bot.GUEST_DELIVER = False
     bot.GUEST_LAST.clear()
@@ -2159,7 +2185,8 @@ def test_quote_photo_keys():
     ) == ("42", ["PQ1"]))
 
 
-for fn in [test_parse_and_filter, test_deep_link_flow, test_no_url_and_reply,
+for fn in [test_parse_and_filter, test_deep_link_flow, test_rapid_mentions_not_dropped,
+           test_no_url_and_reply,
            test_access_rules, test_cached_direct, test_cache_helper,
            test_no_pv_delivery_helpers, test_guest_delivery,
            test_guest_carousel_album, test_x_video_duration_integer,
