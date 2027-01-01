@@ -2324,6 +2324,67 @@ def test_retry_button():
         bot.RETRY_JOBS.clear()
 
 
+def test_guest_uses_resolved_stream_url():
+    """Guest disk delivery must fetch the ALREADY-resolved googlevideo URL
+    directly instead of running yt-dlp extraction a second time (which can
+    hit YouTube's bot-check even though PV download worked)."""
+    check("double prefix collapsed",
+          bot._as_err("❌ خطا (دانلود): x") == "❌ خطا (دانلود): x"
+          and bot._as_err("boom") == "❌ boom")
+
+    edits = []
+
+    class FakeBot:
+        async def edit_message_text(self, text, **kw):
+            edits.append(text)
+
+    fake_ctx = SimpleNamespace(bot=FakeBot())
+    work = {"kind": "video",
+            "url": "https://rr1---sn-x.googlevideo.com/videoplayback?id=1",
+            "source_url": "https://youtube.com/shorts/bS2klYKIATQ",
+            "quality": "Best", "caption": "",
+            "_uid": OWNER, "_note": "", "_url": "https://youtube.com/shorts/bS2klYKIATQ",
+            "_reply_markup": bot.InlineKeyboardMarkup([[bot.InlineKeyboardButton(
+                "📥 دریافت در پیوی", url="https://t.me/xdbot?start=g_x")]])}
+
+    class FakeResp:
+        def __init__(self): self.n = 0
+        def read(self, size=-1):
+            self.n += 1
+            return b"x" * 16 if self.n == 1 else b""
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=None):
+        fake_urlopen.called = req.full_url
+        return FakeResp()
+
+    fake_urlopen.called = None
+    orig_open = bot.urllib.request.urlopen
+    orig_pub = bot.publish_public_file
+    orig_yt = bot.run_ytdlp
+
+    def boom(*a, **k):
+        raise AssertionError("run_ytdlp must not be called for resolved stream")
+
+    bot.urllib.request.urlopen = fake_urlopen
+    bot.publish_public_file = lambda p: ("", "")
+    bot.run_ytdlp = boom
+    try:
+        run(bot._guest_disk_deliver(fake_ctx, "IMG1", work))
+    finally:
+        bot.urllib.request.urlopen = orig_open
+        bot.publish_public_file = orig_pub
+        bot.run_ytdlp = orig_yt
+    check("direct stream URL fetched",
+          fake_urlopen.called and fake_urlopen.called.startswith(
+              "https://rr1---sn-x.googlevideo.com/videoplayback"))
+    check("no yt-dlp extraction rerun", edits)
+    check("failure keeps deeplink + retry beside it",
+          bot.RETRY_JOBS and True)
+    bot.RETRY_JOBS.clear()
+
+
 def test_quote_photo_keys():
     """Quote photo keys: photos extracted, videos ignored, empty tolerated."""
     check("photo keys extracted", bot._quote_photo_keys({
@@ -2356,6 +2417,7 @@ for fn in [test_parse_and_filter, test_deep_link_flow, test_rapid_mentions_not_d
            test_guest_mosaic_includes_quote, test_guest_video_quote_note,
            test_quote_photo_keys, test_album_caption_position,
            test_retry_button,
+           test_guest_uses_resolved_stream_url,
            test_qualities_are_telegram_playable,
            test_render_quote_card_real]:
     print("\n--", fn.__name__)

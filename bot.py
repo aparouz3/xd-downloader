@@ -3394,6 +3394,12 @@ def _spawn(coro) -> None:
     task.add_done_callback(_GUEST_TASKS.discard)
 
 
+def _as_err(err: str) -> str:
+    """Prefix '❌' exactly once (run_ytdlp already returns an '❌ خطا…' block)."""
+    e = (err or "").strip() or "خطای نامشخص"
+    return e if e.startswith("❌") else f"❌ {e}"
+
+
 def _err_pre(detail: str, limit: int = 300) -> str:
     """HTML-safe <pre> block with the redacted error detail, or ''."""
     d = redact_text((detail or "").strip().replace("\n", " "))[:limit]
@@ -4040,7 +4046,9 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
 
     try:
         # Download to disk (same path as PV downloads).
-        if work.get("direct") and work.get("url"):
+        resolved_direct = bool(work.get("url")) and (
+            work.get("direct") or _url_is_ip_locked(work.get("url")))
+        if resolved_direct and work.get("url"):
             # Instagram slides expose a direct CDN URL; yt-dlp can't fetch
             # image-only posts, so pull the exact slide instead.
             headers = {"User-Agent": BROWSER_UA}
@@ -4056,7 +4064,7 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                 "guest_" + secrets.token_hex(8) + ext)
             try:
                 req = urllib.request.Request(work["url"], headers=headers)
-                with urllib.request.urlopen(req, timeout=90) as r, open(dest, "wb") as fh:
+                with urllib.request.urlopen(req, timeout=180) as r, open(dest, "wb") as fh:
                     shutil.copyfileobj(r, fh)
                 path = dest
             except Exception:
@@ -4073,7 +4081,7 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                     run_ytdlp, source, start_q, False)
                 if err:
                     await _guest_edit(
-                        ctx, inline_message_id, f"❌ {err}",
+                        ctx, inline_message_id, _as_err(err),
                         reply_markup=_guest_err_kb(
                             reply_markup, work.get("_uid"),
                             work.get("_url") or source, work.get("_note", "")))
@@ -4095,7 +4103,7 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                 run_ytdlp, source, start_q, False)
             if err:
                 await _guest_edit(
-                    ctx, inline_message_id, f"❌ {err}",
+                    ctx, inline_message_id, _as_err(err),
                     reply_markup=_guest_err_kb(
                         reply_markup, work.get("_uid"),
                         work.get("_url") or source, work.get("_note", "")))
@@ -4123,7 +4131,7 @@ async def _guest_disk_deliver(ctx, inline_message_id: str | None, work: dict,
                 run_ytdlp, source, low, False)
             if err or not path:
                 await _guest_edit(
-                    ctx, inline_message_id, f"❌ {err}",
+                    ctx, inline_message_id, _as_err(err),
                     reply_markup=_guest_err_kb(
                         reply_markup, work.get("_uid"),
                         work.get("_url") or source, work.get("_note", "")))
